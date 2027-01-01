@@ -73,8 +73,9 @@
 
     /* Content area */
     .markdown-body {
-      /* Fixed-position content stays inside the document and can't cover the app. */
-      contain: layout;
+      /* Fixed-position content stays inside the document and can't cover the app.
+         A transform rather than layout containment, which makes wide content unscrollable. */
+      transform: translate(0);
       max-width: 980px;
       margin: 0 auto;
       padding: 48px 40px 32px;
@@ -437,6 +438,8 @@
       .markdown-body {
         padding: 20px 40px !important;
         max-width: none !important;
+        /* No app chrome to protect on paper, and transforms can upset page breaks. */
+        transform: none !important;
       }
     }
   </style>
@@ -813,16 +816,22 @@
         if ((name === 'href' || name === 'src') && /^[a-z]:(?:[\\/]|%5c)/i.test(data.attrValue)) {
           data.forceKeepAttr = true;
         }
+        // SVG links could navigate away; in-document references (a gradient
+        // reusing another's stops) can't leave the page.
+        if (name === 'xlink:href' && !data.attrValue.startsWith('#')) {
+          data.keepAttr = false;
+        }
         // DOMPurify drops any attribute containing "-->"; keep ordinary alt/title text.
         if (name === 'alt' || name === 'title') {
           data.attrValue = data.attrValue.replace(/--(!?)>/g, '-- $1>');
         }
       });
       return (html) => purify.sanitize(html, {
-        // Forms, image maps and SVG links could navigate the window away from
-        // the viewer; <style> could hide it or restyle it into a trap.
+        // Forms and image maps could navigate the window away from the viewer;
+        // <style> could hide it or restyle it into a trap. Popovers and
+        // command-opened modal dialogs draw in the top layer, above the app.
         FORBID_TAGS: ['form', 'area', 'style'],
-        FORBID_ATTR: ['xlink:href', 'formaction'],
+        FORBID_ATTR: ['formaction', 'popover', 'popovertarget', 'popovertargetaction', 'command', 'commandfor'],
         // KaTeX's MathML keeps the TeX source in an annotation.
         ADD_TAGS: ['semantics', 'annotation'],
         ADD_ATTR: ['encoding'],

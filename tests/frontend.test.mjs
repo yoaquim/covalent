@@ -801,6 +801,9 @@ const HOSTILE = [
   ['image map area', '<map name="m"><area shape="rect" coords="0,0,9,9" href="https://evil.example/"></map>', /<area|evil\.example/i],
   ['svg xlink link', '<svg><a xlink:href="https://evil.example/"><text>x</text></a></svg>', /xlink:href|evil\.example/i],
   ['style block', 'Some text.\n\n<div>x<style>body{display:none}</style></div>', /<style|display:none/i],
+  ['popover over the app', '<button popovertarget="p" popovertargetaction="show">Read</button><div id="p" popover style="position:fixed;inset:0">x</div>', /popover/i],
+  ['modal dialog by command', '<button commandfor="d" command="show-modal">Read</button><dialog id="d">x</dialog>', /command/i],
+  ['svg xlink script link', '<svg><a xlink:href="javascript:alert(1)"><text>x</text></a></svg>', /xlink:href|javascript:/i],
 ];
 for (const [name, md, bad] of HOSTILE) {
   test(`hostile Markdown is neutralized: ${name}`, () => {
@@ -973,7 +976,23 @@ test('the click handler routes every link through linkHref', () => {
 test('document content is boxed in so it cannot cover the app', () => {
   const rule = html.match(/\n    \.markdown-body \{[^}]*\}/);
   assert(rule, '.markdown-body rule not found');
-  assertMatch(/contain:\s*layout/, rule[0]);
+  // A transform boxes in fixed-position content; contain: layout would also
+  // turn wide content's overflow into unscrollable ink overflow.
+  assertMatch(/transform:\s*translate\(0\)/, rule[0]);
+  assertNoMatch(/contain:\s*layout/, rule[0], 'contain: layout cuts off wide content');
+});
+
+test('print drops the transform so pages break normally', () => {
+  const print = html.match(/@media print \{[\s\S]*?\n    \}/);
+  assert(print, '@media print block not found');
+  const rule = print[0].match(/\.markdown-body \{[^}]*\}/);
+  assert(rule, 'print .markdown-body rule not found');
+  assertMatch(/transform:\s*none !important/, rule[0]);
+});
+
+test('inline SVG keeps in-document xlink:href references', () => {
+  const out = sanitize('<svg><linearGradient id="a"><stop offset="0"/></linearGradient><linearGradient id="b" xlink:href="#a"/></svg>');
+  assertMatch(/<lineargradient id="b" xlink:href="#a"/i, out, out);
 });
 
 test('KaTeX MathML keeps its semantics and annotation', () => {
