@@ -7,10 +7,15 @@ on:
     branches: [main]
   schedule:
     - cron: '0 6 * * 1'
+  # Merges to main test and build, but upload nothing. Publishing a GitHub
+  # Release (tag vX.Y.Z) is what attaches the installers to it.
+  release:
+    types: [published]
 
 concurrency:
   group: ci-${{ github.ref }}
-  cancel-in-progress: true
+  # Never cancel a release build halfway through its uploads.
+  cancel-in-progress: ${{ github.event_name != 'release' }}
 
 jobs:
   audit:
@@ -54,31 +59,18 @@ jobs:
       - name: Run Rust tests
         run: cd src-tauri && cargo test
 
-  release:
+  # Catches a broken Windows or installer build at merge time, not at release.
+  build:
     needs: [audit, test]
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    if: github.event_name == 'push'
     strategy:
-      # A failure on one platform must not cancel the other's build/upload.
       fail-fast: false
       matrix:
-        include:
-          - os: macos-latest
-            targets: dmg
-          - os: windows-latest
-            targets: nsis
+        os: [macos-latest, windows-latest]
     runs-on: ${{ matrix.os }}
-    permissions:
-      contents: write
 
     steps:
       - uses: actions/checkout@v4
-
-      - name: Get version
-        id: version
-        shell: bash
-        run: |
-          VERSION=$(python3 -c "import json; print(json.load(open('src-tauri/tauri.conf.json'))['version'])")
-          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
 
       - name: Setup Node
         uses: actions/setup-node@v4
@@ -99,32 +91,64 @@ jobs:
       - name: Build
         run: npx tauri build
 
-      - name: Create tag
-        if: matrix.os == 'macos-latest'
+  release:
+    needs: [audit, test]
+    if: github.event_name == 'release'
+    strategy:
+      # A failure on one platform must not cancel the other's build/upload.
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-latest
+            bundle: dmg/*.dmg
+          - os: windows-latest
+            bundle: nsis/*.exe
+    runs-on: ${{ matrix.os }}
+    permissions:
+      contents: write
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Check release tag matches the version files
+        shell: bash
+        env:
+          TAG: ${{ github.event.release.tag_name }}
+        run: node scripts/check-version.mjs "$TAG"
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Build
+        run: npx tauri build
+
+      - name: Upload installer to the release
+        shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.event.release.tag_name }}
+        # Never overwrite an existing asset: replacing a published installer changes its checksum
+        # and breaks the one the Homebrew tap recorded.
         run: |
-          VERSION=${{ steps.version.outputs.version }}
-          git tag -f "v${VERSION}"
-          git push -f origin "v${VERSION}"
-
-      - name: Upload to Release (macOS)
-        if: matrix.os == 'macos-latest'
-        uses: softprops/action-gh-release@v2
-        with:
-          tag_name: v${{ steps.version.outputs.version }}
-          files: |
-            src-tauri/target/release/bundle/dmg/*.dmg
-            src-tauri/target/release/bundle/macos/*.app
-          draft: false
-          generate_release_notes: true
-
-      - name: Upload to Release (Windows)
-        if: matrix.os == 'windows-latest'
-        uses: softprops/action-gh-release@v2
-        with:
-          tag_name: v${{ steps.version.outputs.version }}
-          files: |
-            src-tauri/target/release/bundle/nsis/*.exe
-          draft: false
-          generate_release_notes: true
+          # The release may have been deleted and republished from another
+          # commit while this run was building.
+          git fetch --force --depth 1 origin "refs/tags/$TAG:refs/tags/$TAG"
+          TAG_SHA=$(git rev-parse "refs/tags/$TAG^{commit}")
+          if [ "$TAG_SHA" != "$GITHUB_SHA" ]; then
+            echo "::error::$TAG now points to $TAG_SHA, but this run built $GITHUB_SHA"
+            exit 1
+          fi
+          gh release upload "$TAG" src-tauri/target/release/bundle/${{ matrix.bundle }}

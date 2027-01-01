@@ -767,6 +767,117 @@ test('single-backslash links are drive-rooted on Windows (Codex P2)', () => {
   assert(resolveAssetPath('%5Cpic.png', String.raw`C:\docs`) === String.raw`C:\pic.png`);
 });
 
+// --- Release: tag must match every version file ---
+
+console.log('\nRelease version check:');
+
+const { versionMismatches } = await import('../scripts/check-version.mjs');
+const { spawnSync } = await import('child_process');
+const { fileURLToPath } = await import('url');
+const versionFiles = (tauri, pkg, cargo) => ({
+  'src-tauri/tauri.conf.json': JSON.stringify({ productName: 'Covalent', version: tauri }),
+  'package.json': JSON.stringify({ name: 'covalent', version: pkg }),
+  'src-tauri/Cargo.toml': `[package]\nname = "covalent"\nversion = "${cargo}"\n\n[dependencies]\nserde = { version = "1" }\n`,
+});
+
+test('tag matching all three version files passes', () => {
+  const problems = versionMismatches('v1.8.7', versionFiles('1.8.7', '1.8.7', '1.8.7'));
+  assert(problems.length === 0, JSON.stringify(problems));
+});
+
+test('each stale version file is named in the failure', () => {
+  const problems = versionMismatches('v1.8.7', versionFiles('1.8.6', '1.8.7', '1.8.5'));
+  assert(problems.length === 2, JSON.stringify(problems));
+  assert(problems.some(p => p.includes('src-tauri/tauri.conf.json') && p.includes('1.8.6')), JSON.stringify(problems));
+  assert(problems.some(p => p.includes('src-tauri/Cargo.toml') && p.includes('1.8.5')), JSON.stringify(problems));
+});
+
+test('Cargo.toml version comes from [package], not a dependency', () => {
+  const files = versionFiles('1.8.7', '1.8.7', '1.8.7');
+  files['src-tauri/Cargo.toml'] = '[dependencies.foo]\nversion = "9.9.9"\n\n[package]\nname = "covalent"\nversion = "1.8.7"\n';
+  const problems = versionMismatches('v1.8.7', files);
+  assert(problems.length === 0, JSON.stringify(problems));
+});
+
+test('tag without the v prefix is rejected', () => {
+  const problems = versionMismatches('1.8.7', versionFiles('1.8.7', '1.8.7', '1.8.7'));
+  assert(problems.length === 1 && problems[0].includes('v1.8.7'), JSON.stringify(problems));
+});
+
+test('the repo\'s own version files agree with each other', () => {
+  const root = new URL('../', import.meta.url);
+  const files = {};
+  for (const f of ['src-tauri/tauri.conf.json', 'package.json', 'src-tauri/Cargo.toml']) {
+    files[f] = readFileSync(new URL(f, root), 'utf8');
+  }
+  const version = JSON.parse(files['package.json']).version;
+  const problems = versionMismatches(`v${version}`, files);
+  assert(problems.length === 0, JSON.stringify(problems));
+});
+
+console.log('\nRelease CI wiring:');
+
+const ciYml = readFileSync(new URL('../.github/workflows/ci.yml', import.meta.url), 'utf8');
+const ciJobs = ciYml.slice(ciYml.indexOf('\njobs:'));
+const releaseJob = ciJobs.slice(ciJobs.indexOf('\n  release:'));
+
+test('CI builds on a published GitHub Release', () => {
+  assertMatch(/^  release:\s*\n\s+types:\s*\[published\]/m, ciYml, 'on.release.types must be [published]');
+});
+
+test('release job runs only for release events, never on a push to main', () => {
+  assertMatch(/if:\s*github\.event_name == 'release'/, releaseJob);
+  assertNoMatch(/refs\/heads\/main/, releaseJob, 'release job must not key off pushes to main');
+});
+
+test('release job checks the tag against the version files before building', () => {
+  const check = releaseJob.indexOf('scripts/check-version.mjs');
+  const build = releaseJob.indexOf('npx tauri build');
+  assert(check >= 0 && build > check, 'check-version must run before the build');
+});
+
+test('release job never moves a tag or overwrites release notes', () => {
+  assertNoMatch(/git tag -f|git push -f/, releaseJob, 'no force-moved tags');
+  assertNoMatch(/generate_release_notes/, releaseJob, 'notes come from the published release');
+});
+
+test('release uploads never replace an installer already on the release', () => {
+  assertMatch(/gh release upload/, releaseJob);
+  assertNoMatch(/--clobber/, releaseJob, 'a replaced .dmg breaks the checksum the Homebrew tap recorded');
+});
+
+test('upload stops if the tag no longer points at the commit this run built', () => {
+  const guard = releaseJob.search(/"\$TAG_SHA" != "\$GITHUB_SHA"/);
+  const upload = releaseJob.indexOf('gh release upload');
+  assert(guard >= 0, 'no tag-vs-built-commit check');
+  assert(upload > guard, 'the check must run before the upload');
+  assertMatch(/git fetch[^\n]*refs\/tags\/\$TAG/, releaseJob, 'must re-read the tag from origin, not the checkout');
+});
+
+test('the release tag reaches shell steps only through env, never inlined', () => {
+  assertNoMatch(/run:[^\n]*\$\{\{\s*github\.event\.release\.tag_name/, releaseJob,
+    'a tag name like v1$(id) would run as shell');
+});
+
+test('pushes to main build both platforms without uploading', () => {
+  const buildJob = ciJobs.slice(ciJobs.indexOf('\n  build:'), ciJobs.indexOf('\n  release:'));
+  assert(ciJobs.includes('\n  build:'), 'no build job');
+  assertMatch(/if:\s*github\.event_name == 'push'/, buildJob);
+  assertMatch(/macos-latest/, buildJob);
+  assertMatch(/windows-latest/, buildJob);
+  assertMatch(/npx tauri build/, buildJob);
+  assertNoMatch(/gh release|contents:\s*write/, buildJob, 'build job must not upload');
+});
+
+test('a tag mismatch tells you to delete the release and its tag', () => {
+  const out = spawnSync(process.execPath,
+    [fileURLToPath(new URL('../scripts/check-version.mjs', import.meta.url)), 'v0.0.0'],
+    { encoding: 'utf8' });
+  assert(out.status === 1, 'expected exit 1, got ' + out.status);
+  assertMatch(/delete (this|the) release and its tag/i, out.stderr,
+    'republishing reuses the old tag, so the advice must say to delete it');
+});
+
 // --- Summary ---
 
 console.log(`\n${passed + failed} tests, ${passed} passed, ${failed} failed\n`);
