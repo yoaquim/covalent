@@ -63,7 +63,7 @@ A release happens when you **publish a GitHub Release**:
 1. Bump the version in all three files (`tauri.conf.json`, `package.json`, `Cargo.toml`) in a PR and merge it
 2. Publish a GitHub Release with tag `vX.Y.Z` matching that version; write the notes there (GitHub's "Generate release notes" button drafts them from merged PRs)
 3. CI runs audit + tests, then `scripts/check-version.mjs` fails the build if the tag doesn't match all three files. To recover, delete the release **and its tag** (GitHub keeps the tag, and republishing would build the old commit again), fix the versions, merge, and publish again
-4. macOS (.dmg) and Windows (.exe) build in parallel and are uploaded to that release. Uploads never replace an existing installer; to redo one, delete that asset first
+4. macOS (.dmg) and Windows (.exe) build in parallel and are uploaded to that release. Uploads never replace an existing installer. A broken `.exe` can be deleted and rebuilt; a published `.dmg` can't, because the Homebrew tap keeps the checksum it recorded for that version, so release a new version instead
 5. The Homebrew tap (`yoaquim/homebrew-tap`) picks up the new release on its nightly schedule; this repo doesn't push to it
 
 Concurrency control cancels stale test runs when new pushes arrive, but never a release build.

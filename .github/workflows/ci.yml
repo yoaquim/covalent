@@ -7,8 +7,8 @@ on:
     branches: [main]
   schedule:
     - cron: '0 6 * * 1'
-  # Merges to main only test. Publishing a GitHub Release (tag vX.Y.Z) is
-  # what builds both platforms and attaches the installers to it.
+  # Merges to main test and build, but upload nothing. Publishing a GitHub
+  # Release (tag vX.Y.Z) is what attaches the installers to it.
   release:
     types: [published]
 
