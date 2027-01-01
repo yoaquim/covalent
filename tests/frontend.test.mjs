@@ -846,6 +846,14 @@ test('release uploads never replace an installer already on the release', () => 
   assertNoMatch(/--clobber/, releaseJob, 'a replaced .dmg breaks the checksum the Homebrew tap recorded');
 });
 
+test('upload stops if the tag no longer points at the commit this run built', () => {
+  const guard = releaseJob.search(/"\$TAG_SHA" != "\$GITHUB_SHA"/);
+  const upload = releaseJob.indexOf('gh release upload');
+  assert(guard >= 0, 'no tag-vs-built-commit check');
+  assert(upload > guard, 'the check must run before the upload');
+  assertMatch(/git fetch[^\n]*refs\/tags\/\$TAG/, releaseJob, 'must re-read the tag from origin, not the checkout');
+});
+
 test('the release tag reaches shell steps only through env, never inlined', () => {
   assertNoMatch(/run:[^\n]*\$\{\{\s*github\.event\.release\.tag_name/, releaseJob,
     'a tag name like v1$(id) would run as shell');

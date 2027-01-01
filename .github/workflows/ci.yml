@@ -142,4 +142,13 @@ jobs:
           TAG: ${{ github.event.release.tag_name }}
         # Never overwrite an existing asset: replacing a published installer changes its checksum
         # and breaks the one the Homebrew tap recorded.
-        run: gh release upload "$TAG" src-tauri/target/release/bundle/${{ matrix.bundle }}
+        run: |
+          # The release may have been deleted and republished from another
+          # commit while this run was building.
+          git fetch --force --depth 1 origin "refs/tags/$TAG:refs/tags/$TAG"
+          TAG_SHA=$(git rev-parse "refs/tags/$TAG^{commit}")
+          if [ "$TAG_SHA" != "$GITHUB_SHA" ]; then
+            echo "::error::$TAG now points to $TAG_SHA, but this run built $GITHUB_SHA"
+            exit 1
+          fi
+          gh release upload "$TAG" src-tauri/target/release/bundle/${{ matrix.bundle }}
