@@ -450,9 +450,9 @@ test('each vendored package directory ships a LICENSE', () => {
 
 console.log('\nLink handling:');
 
-test('content click handler intercepts anchor clicks', () => {
+test('content click handler intercepts link clicks', () => {
   assert(html.includes("content.addEventListener('click'"));
-  assert(html.includes("closest('a[href]')"));
+  assert(html.includes("target.closest('a, [href]')"), 'links are found via closest(\'a, [href]\')');
   assert(html.includes('e.preventDefault()'));
 });
 
@@ -918,6 +918,42 @@ test('anchor targets keep their id and name, even reserved ones', () => {
   const out = sanitize('<a name="links"></a><a id="title"></a>');
   assertMatch(/<a name="links">/, out, out);
   assertMatch(/<a id="title">/, out, out);
+});
+
+test('ids survive on ordinary elements, not on ones document exposes by name', () => {
+  const out = sanitize('<p id="images">p</p><details id="links"><summary>s</summary></details><div id="title">d</div><img id="forms" src="a.png">');
+  for (const bit of ['<p id="images">', '<details id="links">', '<div id="title">']) assert(out.includes(bit), `lost ${bit}: ${out}`);
+  assertNoMatch(/id="forms"/, out, out);
+});
+
+const linkHref = extractFn('linkHref');
+const linkDoc = (body) => new JSDOM(`<body>${body}</body>`).window.document;
+
+test('link clicks are caught on SVG xlink:href links (Mermaid click)', () => {
+  const doc = linkDoc('<svg><a xlink:href="https://evil.example/"><g><text id="t">A</text></g></a></svg>');
+  assert(linkHref(doc.getElementById('t')) === 'https://evil.example/', 'xlink:href link not caught');
+});
+
+test('link clicks are caught on MathML href', () => {
+  const doc = linkDoc('<math><mi id="m" href="https://evil.example/">x</mi></math>');
+  assert(linkHref(doc.getElementById('m')) === 'https://evil.example/', 'MathML href not caught');
+});
+
+test('link clicks still resolve plain anchors and ignore non-links', () => {
+  const doc = linkDoc('<p><a href="other.md#x"><b id="b">go</b></a> <span id="s">text</span></p>');
+  assert(linkHref(doc.getElementById('b')) === 'other.md#x');
+  assert(linkHref(doc.getElementById('s')) === null);
+});
+
+test('the click handler routes every link through linkHref', () => {
+  assertMatch(/content\.addEventListener\('click', \(e\) => \{\n\s+const href = linkHref\(e\.target\);/, html);
+  assertNoMatch(/closest\('a\[href\]'\)/, html, 'old a[href]-only matching remains');
+});
+
+test('document content is boxed in so it cannot cover the app', () => {
+  const rule = html.match(/\n    \.markdown-body \{[^}]*\}/);
+  assert(rule, '.markdown-body rule not found');
+  assertMatch(/contain:\s*layout/, rule[0]);
 });
 
 test('KaTeX MathML keeps its semantics and annotation', () => {

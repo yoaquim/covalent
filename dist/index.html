@@ -73,6 +73,8 @@
 
     /* Content area */
     .markdown-body {
+      /* Fixed-position content stays inside the document and can't cover the app. */
+      contain: layout;
       max-width: 980px;
       margin: 0 auto;
       padding: 48px 40px 32px;
@@ -739,11 +741,19 @@
       return { type: 'local', path: abs };
     }
 
+    // Anything the webview would follow as a link: HTML and SVG <a>, MathML
+    // href, and the xlink:href Mermaid puts on clickable diagram nodes.
+    function linkHref(target) {
+      const el = target.closest('a, [href]');
+      if (!el) return null;
+      return el.getAttribute('href') ?? el.getAttributeNS('http://www.w3.org/1999/xlink', 'href');
+    }
+
     content.addEventListener('click', (e) => {
-      const a = e.target.closest('a[href]');
-      if (!a) return;
+      const href = linkHref(e.target);
+      if (href == null) return;
       try {
-        const action = linkAction(a.getAttribute('href'), currentFilePath);
+        const action = linkAction(href, currentFilePath);
         if (!action || action.type === 'anchor') return;
         e.preventDefault();
         const t = window.__TAURI__;
@@ -786,9 +796,9 @@
         const name = data.attrName;
         const tag = node.nodeName;
         // Fragment targets: DOMPurify drops ids and names that match document
-        // properties ("links", "title"). Headings and anchors can't clobber
-        // document or run script, and #fragment links need them.
-        if ((name === 'id' && /^(H[1-6]|A)$/.test(tag)) || (name === 'name' && tag === 'A')) {
+        // properties ("links", "title"). Only the elements below are exposed on
+        // document by name; an id anywhere else can't clobber it or run script.
+        if ((name === 'id' && !/^(IMG|FORM|EMBED|OBJECT|IFRAME)$/.test(tag)) || (name === 'name' && tag === 'A')) {
           data.forceKeepAttr = true;
         }
         // Windows drive paths (C:/, C:\, marked's C:%5C) read as an unknown URI
