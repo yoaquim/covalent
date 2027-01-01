@@ -588,17 +588,24 @@
       return `<h${depth} id="${id}">${text}</h${depth}>\n`;
     };
 
-    renderer.code = function({ text, lang }) {
+    function escapeHtml(str) {
+      return str.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+    }
+
+    // Code text arrives raw. Mermaid decodes entities when it reads the block,
+    // so escaped source reaches it intact (<<choice>>, <br> in labels).
+    function renderCode({ text, lang }) {
       if (lang === 'mermaid') {
-        return `<pre class="mermaid">${text}</pre>`;
+        return `<pre class="mermaid">${escapeHtml(text)}</pre>`;
       }
       try {
         const highlighted = hljs.highlight(text, { language: lang || 'plaintext', ignoreIllegals: true }).value;
         return `<pre><code class="hljs language-${lang || 'plaintext'}">${highlighted}</code></pre>`;
       } catch {
-        return `<pre><code>${text}</code></pre>`;
+        return `<pre><code>${escapeHtml(text)}</code></pre>`;
       }
-    };
+    }
+    renderer.code = renderCode;
 
     marked.setOptions({ renderer, gfm: true, breaks: false });
 
@@ -775,13 +782,34 @@
     // A Markdown file can carry raw HTML. The window can reach the Tauri API
     // (file reads included), so nothing that could run script may enter the page.
     function createSanitizer(purify) {
-      // Heading ids come from headingId(), not the file. DOMPurify would drop
-      // ones that match document properties ("links", "title"), breaking
-      // #fragment links; an id on a heading can't run script or clobber document.
       purify.addHook('uponSanitizeAttribute', (node, data) => {
-        if (data.attrName === 'id' && /^H[1-6]$/.test(node.nodeName)) data.forceKeepAttr = true;
+        const name = data.attrName;
+        const tag = node.nodeName;
+        // Fragment targets: DOMPurify drops ids and names that match document
+        // properties ("links", "title"). Headings and anchors can't clobber
+        // document or run script, and #fragment links need them.
+        if ((name === 'id' && /^(H[1-6]|A)$/.test(tag)) || (name === 'name' && tag === 'A')) {
+          data.forceKeepAttr = true;
+        }
+        // Windows drive paths (C:/, C:\, marked's C:%5C) read as an unknown URI
+        // scheme. A letter, colon and separator can't be a script scheme.
+        if ((name === 'href' || name === 'src') && /^[a-z]:(?:[\\/]|%5c)/i.test(data.attrValue)) {
+          data.forceKeepAttr = true;
+        }
+        // DOMPurify drops any attribute containing "-->"; keep ordinary alt/title text.
+        if (name === 'alt' || name === 'title') {
+          data.attrValue = data.attrValue.replace(/--(!?)>/g, '-- $1>');
+        }
       });
-      return (html) => purify.sanitize(html);
+      return (html) => purify.sanitize(html, {
+        // Forms, image maps and SVG links could navigate the window away from
+        // the viewer; <style> could hide it or restyle it into a trap.
+        FORBID_TAGS: ['form', 'area', 'style'],
+        FORBID_ATTR: ['xlink:href', 'formaction'],
+        // KaTeX's MathML keeps the TeX source in an annotation.
+        ADD_TAGS: ['semantics', 'annotation'],
+        ADD_ATTR: ['encoding'],
+      });
     }
     const sanitizeRendered = createSanitizer(DOMPurify);
 

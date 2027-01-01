@@ -49,7 +49,7 @@ When adding features, write tests first when feasible. When fixing bugs, add a r
 - **macOS-specific:** `core-foundation` FFI for `LSSetDefaultRoleHandlerForContentType` (set default viewer), title bar overlay style
 - **Multi-window:** Each window gets a unique label via `WINDOW_COUNTER`; initial file passed via `initialization_script`
 - **Theme:** Persisted to `localStorage`, restored on launch; falls back to system preference
-- **Sanitizing:** rendered Markdown always goes through `sanitizeRendered` (DOMPurify) before `innerHTML`. The window can call Tauri commands such as `read_file`, so a file's raw HTML must never reach the page unsanitized
+- **Sanitizing:** rendered Markdown always goes through `sanitizeRendered` (DOMPurify) before `innerHTML`. The window can call Tauri commands such as `read_file`, so a file's raw HTML must never reach the page unsanitized. It also forbids `form`/`area`/`style` (window navigation, hiding the viewer) and keeps Windows drive paths, heading/anchor ids and KaTeX's MathML annotation. Code text goes through `escapeHtml` in `renderCode` before it's inserted
 
 ## Platform
 

@@ -795,6 +795,12 @@ const HOSTILE = [
   ['object data', '<object data="javascript:alert(1)"></object>', /<object|javascript:/i],
   ['form action', '<form action="javascript:alert(1)"><button>go</button></form>', /javascript:/i],
   ['math href', '<math><mi xlink:href="javascript:alert(1)">x</mi></math>', /javascript:/i],
+  ['form to a web page', '<form action="https://evil.example/"><button>go</button></form>', /<form|evil\.example/i],
+  ['form to a local asset page', '<form action="http://asset.localhost/C:/x/a.html"><button>go</button></form>', /<form|asset\.localhost/i],
+  ['button formaction', '<button formaction="https://evil.example/">go</button>', /formaction|evil\.example/i],
+  ['image map area', '<map name="m"><area shape="rect" coords="0,0,9,9" href="https://evil.example/"></map>', /<area|evil\.example/i],
+  ['svg xlink link', '<svg><a xlink:href="https://evil.example/"><text>x</text></a></svg>', /xlink:href|evil\.example/i],
+  ['style block', 'Some text.\n\n<div>x<style>body{display:none}</style></div>', /<style|display:none/i],
 ];
 for (const [name, md, bad] of HOSTILE) {
   test(`hostile Markdown is neutralized: ${name}`, () => {
@@ -866,6 +872,59 @@ test('plain GFM survives: tables, task lists, strikethrough', () => {
   assertMatch(/<table>/, out);
   assertMatch(/<input[^>]*checked[^>]*type="checkbox"|<input[^>]*type="checkbox"[^>]*checked/, out, out);
   assertMatch(/<del>gone<\/del>/, out);
+});
+
+test('Windows drive paths keep their link and image targets', () => {
+  const out = renderSafe(String.raw`[a](C:/docs/next.md) [b](C:\docs\next.md) ![c](C:/pics/a.png) ![d](D:\pics\b.png)`);
+  for (const bit of ['href="C:/docs/next.md"', 'href="C:%5Cdocs%5Cnext.md"', 'src="C:/pics/a.png"', 'src="D:%5Cpics%5Cb.png"']) {
+    assert(out.includes(bit), `lost ${bit}: ${out}`);
+  }
+  const href = out.match(/href="(C:%5C[^"]*)"/)[1];
+  const action = linkAction(href, String.raw`C:\docs\a.md`);
+  assert(action.type === 'markdown' && action.path === String.raw`C:\docs\next.md`, JSON.stringify(action));
+});
+
+test('drive-path exception never admits a script scheme', () => {
+  const out = sanitize('<a href="javascript:alert(1)">x</a><img src="vbscript:msgbox(1)"><a href="c:javascript:alert(1)">y</a>');
+  assertNoMatch(/javascript:|vbscript:/i, out, out);
+});
+
+const renderCode = extractFn('renderCode', { hljs: hljsLib, escapeHtml: extractFn('escapeHtml') });
+
+test('Mermaid source keeps <<choice>> markers and <angle> label text', () => {
+  const src = 'stateDiagram-v2\n  state pick <<choice>>\n  A["GET /<id>"] --> pick';
+  const out = sanitize(renderCode({ text: src, lang: 'mermaid' }));
+  const dom = new JSDOM(`<body>${out}</body>`).window.document;
+  const pre = dom.querySelector('pre.mermaid');
+  assert(pre, 'no pre.mermaid: ' + out);
+  assert(pre.textContent === src, 'mermaid source changed: ' + JSON.stringify(pre.textContent));
+});
+
+test('code in an unknown language shows as text, not HTML', () => {
+  const out = sanitize(renderCode({ text: '<b>bold</b> & <i>x</i>', lang: 'not-a-language' }));
+  const code = new JSDOM(`<body>${out}</body>`).window.document.querySelector('pre code');
+  assert(code && code.textContent === '<b>bold</b> & <i>x</i>', out);
+});
+
+test('alt and title text containing --> survive', () => {
+  const out = renderSafe('![A --> B](x.png "t --> u")');
+  const img = new JSDOM(`<body>${out}</body>`).window.document.querySelector('img');
+  assert(img.getAttribute('alt') && img.getAttribute('alt').startsWith('A --'), 'alt lost: ' + out);
+  assert(img.getAttribute('title') && img.getAttribute('title').startsWith('t --'), 'title lost: ' + out);
+  assertNoMatch(/-->/, out, 'a literal --> must not reach the page inside an attribute');
+});
+
+test('anchor targets keep their id and name, even reserved ones', () => {
+  const out = sanitize('<a name="links"></a><a id="title"></a>');
+  assertMatch(/<a name="links">/, out, out);
+  assertMatch(/<a id="title">/, out, out);
+});
+
+test('KaTeX MathML keeps its semantics and annotation', () => {
+  const math = katexLib.renderToString('\\frac{a}{b}', { displayMode: false, throwOnError: false });
+  const out = sanitize(math);
+  assertMatch(/<semantics>/, out, 'semantics dropped');
+  assertMatch(/<annotation encoding="application\/x-tex">\\frac\{a\}\{b\}<\/annotation>/, out, out.slice(0, 400));
 });
 
 // --- Release: tag must match every version file ---
