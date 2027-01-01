@@ -6,14 +6,14 @@ Lightweight native Markdown viewer built with Tauri 2 (Rust + HTML/JS). Viewer o
 
 - **Backend:** Rust / Tauri 2
 - **Frontend:** Single `dist/index.html` — vanilla JS, no build step
-- **Rendering:** marked.js (GFM), highlight.js (syntax), mermaid (diagrams), KaTeX (math)
+- **Rendering:** marked.js (GFM), highlight.js (syntax), mermaid (diagrams), KaTeX (math), DOMPurify (sanitizes rendered HTML)
 - **All third-party JS/CSS vendored** under `dist/vendor/<pkg>/<version>/` — no bundler, no runtime CDN requests (see `dist/vendor/MANIFEST.md`)
 
 ## Project Structure
 
 ```
 dist/index.html            # Entire frontend (HTML + CSS + JS)
-dist/vendor/                # Vendored marked, mermaid, KaTeX, highlight.js, github-markdown-css (+ MANIFEST.md)
+dist/vendor/                # Vendored marked, mermaid, KaTeX, highlight.js, DOMPurify, github-markdown-css (+ MANIFEST.md)
 src-tauri/src/main.rs       # Entire backend
 src-tauri/tauri.conf.json   # Tauri config, file associations, window setup
 src-tauri/Cargo.toml        # Rust dependencies
@@ -36,7 +36,7 @@ npm test                 # Run all tests (JS + Rust)
 
 Red-green-refactor. Tests must pass before committing.
 
-- **JS tests** (`tests/frontend.test.mjs`): inline/block math regex matching, currency dollar sign rejection, Windows/Unix path splitting, print/find wiring, and a vendored-assets check (no remote `<script>`/`<link>`, every referenced file exists, LICENSE per package), the release version check, and release CI wiring. Run with `node tests/frontend.test.mjs`.
+- **JS tests** (`tests/frontend.test.mjs`): inline/block math regex matching, currency dollar sign rejection, Windows/Unix path splitting, print/find wiring, and a vendored-assets check (no remote `<script>`/`<link>`, every referenced file exists, LICENSE per package), sanitizing of hostile Markdown (via jsdom, a dev dependency), the release version check, and release CI wiring. Run with `node tests/frontend.test.mjs`.
 - **Rust tests** (`src-tauri/src/main.rs`): file reading, path escaping, window label incrementing. Run with `cd src-tauri && cargo test`.
 - **Combined**: `npm test` runs both.
 
@@ -49,6 +49,7 @@ When adding features, write tests first when feasible. When fixing bugs, add a r
 - **macOS-specific:** `core-foundation` FFI for `LSSetDefaultRoleHandlerForContentType` (set default viewer), title bar overlay style
 - **Multi-window:** Each window gets a unique label via `WINDOW_COUNTER`; initial file passed via `initialization_script`
 - **Theme:** Persisted to `localStorage`, restored on launch; falls back to system preference
+- **Sanitizing:** rendered Markdown always goes through `sanitizeRendered` (DOMPurify) before `innerHTML`. The window can call Tauri commands such as `read_file`, so a file's raw HTML must never reach the page unsanitized
 
 ## Platform
 

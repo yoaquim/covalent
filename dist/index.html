@@ -14,6 +14,7 @@
   <script src="vendor/marked/18.0.11/marked.umd.js"></script>
   <script src="vendor/mermaid/11.17.2/mermaid.min.js"></script>
   <script src="vendor/highlight.js/11.11.1/highlight.min.js"></script>
+  <script src="vendor/dompurify/3.5.3/purify.min.js"></script>
   <style>
     * { margin: 0; padding: 0; box-sizing: border-box; }
 
@@ -770,13 +771,27 @@
       }
     }
 
+    // --- Sanitizing ---
+    // A Markdown file can carry raw HTML. The window can reach the Tauri API
+    // (file reads included), so nothing that could run script may enter the page.
+    function createSanitizer(purify) {
+      // Heading ids come from headingId(), not the file. DOMPurify would drop
+      // ones that match document properties ("links", "title"), breaking
+      // #fragment links; an id on a heading can't run script or clobber document.
+      purify.addHook('uponSanitizeAttribute', (node, data) => {
+        if (data.attrName === 'id' && /^H[1-6]$/.test(node.nodeName)) data.forceKeepAttr = true;
+      });
+      return (html) => purify.sanitize(html);
+    }
+    const sanitizeRendered = createSanitizer(DOMPurify);
+
     // --- Rendering ---
     async function renderMarkdown(md, fileName) {
       lastMd = md;
       lastName = fileName;
 
       headingSlugs = new Set();
-      content.innerHTML = marked.parse(md);
+      content.innerHTML = sanitizeRendered(marked.parse(md));
       if (currentFilePath) rewriteRelativeAssets(dirname(currentFilePath));
       content.style.display = '';
       dropZone.style.display = 'none';

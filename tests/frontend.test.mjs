@@ -767,6 +767,107 @@ test('single-backslash links are drive-rooted on Windows (Codex P2)', () => {
   assert(resolveAssetPath('%5Cpic.png', String.raw`C:\docs`) === String.raw`C:\pic.png`);
 });
 
+// --- Sanitizing rendered Markdown ---
+// A Markdown file can carry raw HTML. Rendered output must lose anything that
+// could run script before it enters the page, and keep everything the viewer draws.
+
+console.log('\nSanitizing rendered Markdown:');
+
+const { JSDOM } = createRequire(import.meta.url)('jsdom');
+const requireVendor = createRequire(import.meta.url);
+const sanitizerSrc = html.match(/function createSanitizer\(purify\) \{[\s\S]*?\n    \}\n/);
+const freshPurify = () => requireVendor('../dist/vendor/dompurify/3.5.3/purify.min.js')(new JSDOM('').window);
+const sanitize = sanitizerSrc
+  ? new Function(sanitizerSrc[0] + '\nreturn createSanitizer;')()(freshPurify())
+  : () => { throw new Error('createSanitizer not found in dist/index.html'); };
+const renderSafe = (md) => sanitize(realMarked.parse(md));
+const katexLib = requireVendor('../dist/vendor/katex/0.16.11/katex.min.js');
+const hljsLib = requireVendor('../dist/vendor/highlight.js/11.11.1/highlight.min.js');
+
+const HOSTILE = [
+  ['img onerror', '<img src=x onerror="alert(1)">', /onerror/i],
+  ['script tag', '<script>alert(1)</script>', /<script/i],
+  ['svg onload', '<svg onload="alert(1)"><circle r="1"/></svg>', /onload/i],
+  ['iframe srcdoc', '<iframe srcdoc="<script>alert(1)</script>"></iframe>', /<iframe|srcdoc/i],
+  ['javascript: link', '[click](javascript:alert(1))', /javascript:/i],
+  ['raw javascript: anchor', '<a href="javascript:alert(1)">x</a>', /javascript:/i],
+  ['details ontoggle', '<details open ontoggle="alert(1)"><summary>s</summary></details>', /ontoggle/i],
+  ['object data', '<object data="javascript:alert(1)"></object>', /<object|javascript:/i],
+  ['form action', '<form action="javascript:alert(1)"><button>go</button></form>', /javascript:/i],
+  ['math href', '<math><mi xlink:href="javascript:alert(1)">x</mi></math>', /javascript:/i],
+];
+for (const [name, md, bad] of HOSTILE) {
+  test(`hostile Markdown is neutralized: ${name}`, () => {
+    const out = renderSafe(md);
+    assertNoMatch(bad, out, `survived sanitizing: ${out}`);
+  });
+}
+
+test('rendered Markdown only reaches the page through the sanitizer', () => {
+  assertNoMatch(/innerHTML\s*=\s*marked\.parse/, html, 'marked output must not go straight into innerHTML');
+  assertMatch(/content\.innerHTML\s*=\s*sanitizeRendered\(marked\.parse\(md\)\)/, html);
+  assertMatch(/const sanitizeRendered = createSanitizer\(DOMPurify\);/, html);
+});
+
+test('DOMPurify loads from the vendored copy before the app script', () => {
+  const tag = html.indexOf('<script src="vendor/dompurify/3.5.3/purify.min.js"></script>');
+  const app = html.indexOf('<script>\n');
+  assert(tag >= 0, 'vendored DOMPurify script tag missing');
+  assert(app > tag, 'DOMPurify must load before the inline app script');
+});
+
+test('heading ids survive, even ones named like document properties', () => {
+  for (const id of ['links', 'images', 'title', 'location', 'installation']) {
+    const out = sanitize(`<h2 id="${id}">${id}</h2>`);
+    assertMatch(new RegExp(`<h2 id="${id}">`), out, `lost heading id: ${out}`);
+  }
+});
+
+test('keeping heading ids lets nothing else through on headings', () => {
+  const out = sanitize('<h2 id="x" onclick="alert(1)" onmouseover="alert(2)">x</h2>');
+  assertMatch(/<h2 id="x"/, out);
+  assertNoMatch(/onclick|onmouseover/i, out, out);
+});
+
+test('ids on non-heading elements still get DOM clobbering protection', () => {
+  const out = sanitize('<img name="getElementById" id="cookie" src="x.png">');
+  assertNoMatch(/getElementById|id="cookie"/, out, out);
+});
+
+test('KaTeX math keeps its markup and inline styles', () => {
+  const math = katexLib.renderToString('\\frac{a}{b}', { displayMode: true, throwOnError: false });
+  const out = sanitize(`<div class="math-block">${math}</div>`);
+  assertMatch(/class="katex-display"/, out);
+  assertMatch(/<math/, out, 'MathML dropped');
+  assertMatch(/style="[^"]+"/, out, 'KaTeX inline styles dropped');
+});
+
+test('Mermaid source survives for mermaid.run to draw', () => {
+  const out = sanitize('<pre class="mermaid">graph TD\n  A--&gt;B</pre>');
+  assertMatch(/<pre class="mermaid">graph TD\n  A--&gt;B<\/pre>/, out, out);
+});
+
+test('highlight.js markup keeps its classes', () => {
+  const code = hljsLib.highlight('const x = 1;', { language: 'javascript' }).value;
+  const out = sanitize(`<pre><code class="hljs language-javascript">${code}</code></pre>`);
+  assertMatch(/class="hljs language-javascript"/, out);
+  assertMatch(/class="hljs-keyword"/, out);
+});
+
+test('links, fragments and local images keep working', () => {
+  const out = renderSafe('[site](https://example.com) [doc](other.md#setup) [top](#intro) ![pic](img/a.png) ![d](data:image/png;base64,iVBORw0KGgo=)');
+  for (const bit of ['href="https://example.com"', 'href="other.md#setup"', 'href="#intro"', 'src="img/a.png"', 'src="data:image/png;base64,iVBORw0KGgo="']) {
+    assert(out.includes(bit), `lost ${bit}: ${out}`);
+  }
+});
+
+test('plain GFM survives: tables, task lists, strikethrough', () => {
+  const out = renderSafe('| a | b |\n|---|---|\n| 1 | 2 |\n\n- [x] done\n\n~~gone~~');
+  assertMatch(/<table>/, out);
+  assertMatch(/<input[^>]*checked[^>]*type="checkbox"|<input[^>]*type="checkbox"[^>]*checked/, out, out);
+  assertMatch(/<del>gone<\/del>/, out);
+});
+
 // --- Release: tag must match every version file ---
 
 console.log('\nRelease version check:');
