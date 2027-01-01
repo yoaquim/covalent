@@ -42,7 +42,7 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
   const problems = versionMismatches(tag, files);
   for (const p of problems) console.error(`::error::${p}`);
   if (problems.length) {
-    console.error('Bump all three files to the release version, merge, then publish the release again.');
+    console.error('Delete this release and its tag (republishing reuses the old tag), bump all three files, merge, then publish a new release from main.');
     process.exit(1);
   }
   console.log(`${tag} matches ${VERSION_FILES.join(', ')}`);

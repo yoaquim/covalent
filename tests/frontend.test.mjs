@@ -772,6 +772,8 @@ test('single-backslash links are drive-rooted on Windows (Codex P2)', () => {
 console.log('\nRelease version check:');
 
 const { versionMismatches } = await import('../scripts/check-version.mjs');
+const { spawnSync } = await import('child_process');
+const { fileURLToPath } = await import('url');
 const versionFiles = (tauri, pkg, cargo) => ({
   'src-tauri/tauri.conf.json': JSON.stringify({ productName: 'Covalent', version: tauri }),
   'package.json': JSON.stringify({ name: 'covalent', version: pkg }),
@@ -837,6 +839,35 @@ test('release job checks the tag against the version files before building', () 
 test('release job never moves a tag or overwrites release notes', () => {
   assertNoMatch(/git tag -f|git push -f/, releaseJob, 'no force-moved tags');
   assertNoMatch(/generate_release_notes/, releaseJob, 'notes come from the published release');
+});
+
+test('release uploads never replace an installer already on the release', () => {
+  assertMatch(/gh release upload/, releaseJob);
+  assertNoMatch(/--clobber/, releaseJob, 'a replaced .dmg breaks the checksum the Homebrew tap recorded');
+});
+
+test('the release tag reaches shell steps only through env, never inlined', () => {
+  assertNoMatch(/run:[^\n]*\$\{\{\s*github\.event\.release\.tag_name/, releaseJob,
+    'a tag name like v1$(id) would run as shell');
+});
+
+test('pushes to main build both platforms without uploading', () => {
+  const buildJob = ciJobs.slice(ciJobs.indexOf('\n  build:'), ciJobs.indexOf('\n  release:'));
+  assert(ciJobs.includes('\n  build:'), 'no build job');
+  assertMatch(/if:\s*github\.event_name == 'push'/, buildJob);
+  assertMatch(/macos-latest/, buildJob);
+  assertMatch(/windows-latest/, buildJob);
+  assertMatch(/npx tauri build/, buildJob);
+  assertNoMatch(/gh release|contents:\s*write/, buildJob, 'build job must not upload');
+});
+
+test('a tag mismatch tells you to delete the release and its tag', () => {
+  const out = spawnSync(process.execPath,
+    [fileURLToPath(new URL('../scripts/check-version.mjs', import.meta.url)), 'v0.0.0'],
+    { encoding: 'utf8' });
+  assert(out.status === 1, 'expected exit 1, got ' + out.status);
+  assertMatch(/delete (this|the) release and its tag/i, out.stderr,
+    'republishing reuses the old tag, so the advice must say to delete it');
 });
 
 // --- Summary ---

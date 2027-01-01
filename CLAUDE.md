@@ -57,13 +57,13 @@ macOS-specific code (core-foundation FFI, title bar overlay, `set_default_md_vie
 
 ## Release
 
-Merging to `main` never releases anything: pushes and PRs only run audit + tests.
+Merging to `main` never releases anything: PRs run audit + tests, and pushes to `main` also build macOS and Windows (no upload) so a broken build shows up before release time.
 
 A release happens when you **publish a GitHub Release**:
 1. Bump the version in all three files (`tauri.conf.json`, `package.json`, `Cargo.toml`) in a PR and merge it
 2. Publish a GitHub Release with tag `vX.Y.Z` matching that version; write the notes there (GitHub's "Generate release notes" button drafts them from merged PRs)
-3. CI runs audit + tests, then `scripts/check-version.mjs` fails the build if the tag doesn't match all three files
-4. macOS (.dmg) and Windows (.exe) build in parallel and are uploaded to that release
+3. CI runs audit + tests, then `scripts/check-version.mjs` fails the build if the tag doesn't match all three files. To recover, delete the release **and its tag** (GitHub keeps the tag, and republishing would build the old commit again), fix the versions, merge, and publish again
+4. macOS (.dmg) and Windows (.exe) build in parallel and are uploaded to that release. Uploads never replace an existing installer; to redo one, delete that asset first
 5. The Homebrew tap (`yoaquim/homebrew-tap`) picks up the new release on its nightly schedule; this repo doesn't push to it
 
 Concurrency control cancels stale test runs when new pushes arrive, but never a release build.

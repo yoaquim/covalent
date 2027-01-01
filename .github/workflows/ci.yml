@@ -59,6 +59,38 @@ jobs:
       - name: Run Rust tests
         run: cd src-tauri && cargo test
 
+  # Catches a broken Windows or installer build at merge time, not at release.
+  build:
+    needs: [audit, test]
+    if: github.event_name == 'push'
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Build
+        run: npx tauri build
+
   release:
     needs: [audit, test]
     if: github.event_name == 'release'
@@ -84,7 +116,10 @@ jobs:
           node-version: 22
 
       - name: Check release tag matches the version files
-        run: node scripts/check-version.mjs "${{ github.event.release.tag_name }}"
+        shell: bash
+        env:
+          TAG: ${{ github.event.release.tag_name }}
+        run: node scripts/check-version.mjs "$TAG"
 
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@stable
@@ -105,4 +140,6 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ github.event.release.tag_name }}
-        run: gh release upload "$TAG" src-tauri/target/release/bundle/${{ matrix.bundle }} --clobber
+        # Never overwrite an existing asset: replacing a published installer changes its checksum
+        # and breaks the one the Homebrew tap recorded.
+        run: gh release upload "$TAG" src-tauri/target/release/bundle/${{ matrix.bundle }}
