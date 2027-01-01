@@ -19,7 +19,8 @@ src-tauri/tauri.conf.json   # Tauri config, file associations, window setup
 src-tauri/Cargo.toml        # Rust dependencies
 package.json                # Tauri CLI + test script
 tests/frontend.test.mjs     # JS tests for math regex, path handling, print/find wiring, vendored assets
-.github/workflows/          # release.yml (macOS + Windows build), audit.yml
+scripts/check-version.mjs   # Release guard: tag must match the version in all three files
+.github/workflows/ci.yml    # Tests + audit on every push/PR; builds and uploads installers on a published release
 ```
 
 ## Commands
@@ -35,7 +36,7 @@ npm test                 # Run all tests (JS + Rust)
 
 Red-green-refactor. Tests must pass before committing.
 
-- **JS tests** (`tests/frontend.test.mjs`): inline/block math regex matching, currency dollar sign rejection, Windows/Unix path splitting, print/find wiring, and a vendored-assets check (no remote `<script>`/`<link>`, every referenced file exists, LICENSE per package). Run with `node tests/frontend.test.mjs`.
+- **JS tests** (`tests/frontend.test.mjs`): inline/block math regex matching, currency dollar sign rejection, Windows/Unix path splitting, print/find wiring, and a vendored-assets check (no remote `<script>`/`<link>`, every referenced file exists, LICENSE per package), the release version check, and release CI wiring. Run with `node tests/frontend.test.mjs`.
 - **Rust tests** (`src-tauri/src/main.rs`): file reading, path escaping, window label incrementing. Run with `cd src-tauri && cargo test`.
 - **Combined**: `npm test` runs both.
 
@@ -56,16 +57,18 @@ macOS-specific code (core-foundation FFI, title bar overlay, `set_default_md_vie
 
 ## Release
 
-Every push to `main` triggers the full CI pipeline:
-1. Audit + tests run in parallel
-2. If both pass, builds macOS (.dmg) and Windows (.exe) in parallel
-3. Auto-tags from version in `tauri.conf.json`
-4. Uploads artifacts to GitHub Release
-5. The Homebrew tap (`yoaquim/homebrew-tap`) updates itself on a schedule by polling GitHub releases; this repo no longer pushes to it
+Merging to `main` never releases anything: pushes and PRs only run audit + tests.
 
-Concurrency control cancels stale runs when new pushes arrive.
+A release happens when you **publish a GitHub Release**:
+1. Bump the version in all three files (`tauri.conf.json`, `package.json`, `Cargo.toml`) in a PR and merge it
+2. Publish a GitHub Release with tag `vX.Y.Z` matching that version; write the notes there (GitHub's "Generate release notes" button drafts them from merged PRs)
+3. CI runs audit + tests, then `scripts/check-version.mjs` fails the build if the tag doesn't match all three files
+4. macOS (.dmg) and Windows (.exe) build in parallel and are uploaded to that release
+5. The Homebrew tap (`yoaquim/homebrew-tap`) picks up the new release on its nightly schedule; this repo doesn't push to it
 
-**ALWAYS include release notes.** Every version bump commit must have a clear, human-readable summary of what changed in the commit message. The CI uses `generate_release_notes: true` which pulls from commit messages — so good commit messages = good release notes. Format: lead with what the user gets, not implementation details.
+Concurrency control cancels stale test runs when new pushes arrive, but never a release build.
+
+**ALWAYS include release notes.** The published release's notes are what users read: lead with what the user gets, not implementation details. Clear PR titles and descriptions make the generated draft a good starting point.
 
 **Version bumps:** Update all three files together: `tauri.conf.json`, `package.json`, `Cargo.toml`.
 
