@@ -945,6 +945,26 @@ test('link clicks still resolve plain anchors and ignore non-links', () => {
   assert(linkHref(doc.getElementById('s')) === null);
 });
 
+test('an inner fragment href cannot hide the outer link', () => {
+  const doc = linkDoc('<a href="https://evil.example/"><span id="s" href="#">Read more</span></a>');
+  assert(linkHref(doc.getElementById('s')) === 'https://evil.example/', 'outer link hidden by inner href');
+});
+
+test('an inner SVG <a> without href cannot hide the outer link', () => {
+  const doc = linkDoc('<a href="https://evil.example/"><svg><a><text id="t">x</text></a></svg></a>');
+  assert(linkHref(doc.getElementById('t')) === 'https://evil.example/', 'outer link hidden by inner <a>');
+});
+
+test('an outer fragment does not hide an inner link', () => {
+  const doc = linkDoc('<a href="#top"><svg><a xlink:href="https://evil.example/"><text id="t">x</text></a></svg></a>');
+  assert(linkHref(doc.getElementById('t')) === 'https://evil.example/');
+});
+
+test('in-page links still resolve to their fragment', () => {
+  const doc = linkDoc('<p><a href="#usage"><b id="b">usage</b></a></p>');
+  assert(linkHref(doc.getElementById('b')) === '#usage');
+});
+
 test('the click handler routes every link through linkHref', () => {
   assertMatch(/content\.addEventListener\('click', \(e\) => \{\n\s+const href = linkHref\(e\.target\);/, html);
   assertNoMatch(/closest\('a\[href\]'\)/, html, 'old a[href]-only matching remains');
