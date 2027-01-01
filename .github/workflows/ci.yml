@@ -7,10 +7,15 @@ on:
     branches: [main]
   schedule:
     - cron: '0 6 * * 1'
+  # Merges to main only test. Publishing a GitHub Release (tag vX.Y.Z) is
+  # what builds both platforms and attaches the installers to it.
+  release:
+    types: [published]
 
 concurrency:
   group: ci-${{ github.ref }}
-  cancel-in-progress: true
+  # Never cancel a release build halfway through its uploads.
+  cancel-in-progress: ${{ github.event_name != 'release' }}
 
 jobs:
   audit:
@@ -56,16 +61,16 @@ jobs:
 
   release:
     needs: [audit, test]
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    if: github.event_name == 'release'
     strategy:
       # A failure on one platform must not cancel the other's build/upload.
       fail-fast: false
       matrix:
         include:
           - os: macos-latest
-            targets: dmg
+            bundle: dmg/*.dmg
           - os: windows-latest
-            targets: nsis
+            bundle: nsis/*.exe
     runs-on: ${{ matrix.os }}
     permissions:
       contents: write
@@ -73,17 +78,13 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Get version
-        id: version
-        shell: bash
-        run: |
-          VERSION=$(python3 -c "import json; print(json.load(open('src-tauri/tauri.conf.json'))['version'])")
-          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
-
       - name: Setup Node
         uses: actions/setup-node@v4
         with:
           node-version: 22
+
+      - name: Check release tag matches the version files
+        run: node scripts/check-version.mjs "${{ github.event.release.tag_name }}"
 
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@stable
@@ -99,32 +100,9 @@ jobs:
       - name: Build
         run: npx tauri build
 
-      - name: Create tag
-        if: matrix.os == 'macos-latest'
+      - name: Upload installer to the release
+        shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
-        run: |
-          VERSION=${{ steps.version.outputs.version }}
-          git tag -f "v${VERSION}"
-          git push -f origin "v${VERSION}"
-
-      - name: Upload to Release (macOS)
-        if: matrix.os == 'macos-latest'
-        uses: softprops/action-gh-release@v2
-        with:
-          tag_name: v${{ steps.version.outputs.version }}
-          files: |
-            src-tauri/target/release/bundle/dmg/*.dmg
-            src-tauri/target/release/bundle/macos/*.app
-          draft: false
-          generate_release_notes: true
-
-      - name: Upload to Release (Windows)
-        if: matrix.os == 'windows-latest'
-        uses: softprops/action-gh-release@v2
-        with:
-          tag_name: v${{ steps.version.outputs.version }}
-          files: |
-            src-tauri/target/release/bundle/nsis/*.exe
-          draft: false
-          generate_release_notes: true
+          TAG: ${{ github.event.release.tag_name }}
+        run: gh release upload "$TAG" src-tauri/target/release/bundle/${{ matrix.bundle }} --clobber
