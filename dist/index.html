@@ -838,7 +838,7 @@
     function createSanitizer(purify) {
       // The app's file-loading addresses (its own localfile protocol, and
       // Tauri's asset protocol) are for the viewer to write, never a document.
-      const namesAssetHost = (value) => {
+      const namesAssetHost = (value, oneAddress) => {
         let v;
         // One bad escape fails the full decode; still read the ASCII ones.
         try { v = decodeURIComponent(value); }
@@ -846,15 +846,18 @@
         // The browser drops these from a host name, so they can't hide one.
         v = v.replace(/[\t\n\r\u00ad\u200b-\u200d\u2060\ufeff]/g, '')
           .normalize('NFKC').replace(/[\u3002\uff0e\uff61]/g, '.').toLowerCase();
-        // The scheme counts where an address starts: the value, a srcset entry, or CSS url().
-        return /(asset|localfile)\.localhost|(^|[\s,('"])(asset|localfile):/.test(v) || /(asset|localfile)%2elocalhost/i.test(value);
+        // The scheme counts where an address starts: the value itself (the browser
+        // trims spaces and control characters first), or else a srcset entry or CSS url().
+        const scheme = oneAddress ? /^[\x00-\x20]*(asset|localfile):/ : /(^|[\s,('"])(asset|localfile):/;
+        return /(asset|localfile)\.localhost/.test(v) || scheme.test(v) || /(asset|localfile)%2elocalhost/i.test(value);
       };
       purify.addHook('uponSanitizeAttribute', (node, data) => {
         const name = data.attrName;
         const tag = node.nodeName;
         // alt and title load nothing, and a click on a link goes through the link handler.
         const loadsNothing = name === 'alt' || name === 'title' || (name === 'href' && tag.toLowerCase() === 'a');
-        if (!loadsNothing && namesAssetHost(data.attrValue)) {
+        const oneAddress = /^(src|href|xlink:href|poster|action|formaction|data)$/.test(name);
+        if (!loadsNothing && namesAssetHost(data.attrValue, oneAddress)) {
           data.keepAttr = false;
           return;
         }

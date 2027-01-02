@@ -913,6 +913,11 @@ test('text and web links mentioning "asset:" are kept', () => {
   assertMatch(/href="https:\/\/example\.com\/docs\/asset:42"/, out);
   const img = sanitize('<img src="https://cdn.example/asset:42.png">');
   assertMatch(/src="https:\/\/cdn\.example\/asset:42\.png"/, img, 'a web address with asset: in its path');
+  // src holds one address, so only its start can name a scheme.
+  for (const src of ['https://cdn.example/w_100,asset:42.png', 'Diagram%20(asset:%20logo).png']) {
+    assertMatch(/src=/, sanitize(`<img src="${src}">`), `lost src ${src}`);
+  }
+  assertNoMatch(/src=/, sanitize('<img src=" localfile://localhost/C%3A%5Cx.png">'), 'a scheme after leading spaces is still the start');
 });
 
 test('rendered Markdown only reaches the page through the sanitizer', () => {
