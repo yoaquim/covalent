@@ -737,13 +737,11 @@
         out = root ? joinPath(root[0] + '\\', rel) : joinPath(baseDir, rel);
       }
       // Opening a path on a network share makes Windows connect to that server
-      // and send the user's login token. Only follow one on the document's own
-      // share; device paths (\\?\, \\.\) never count as one.
-      const share = (p) => {
-        const m = /^[\\/]{2}([^\\/?.][^\\/]*)[\\/]+([^\\/]+)/.exec(p || '');
-        return m ? `${m[1]}\\${m[2]}`.toLowerCase() : null;
-      };
-      if (/^[\\/]{2}/.test(out) && (!share(out) || share(out) !== share(baseDir))) return null;
+      // and send the user's login token. Rust decides which shares are allowed
+      // (only ones a document was opened from, even through a mapped drive or a
+      // folder link) before touching the disk. Device paths (\\?\, \\.\) never
+      // name a plain share, so they're refused here.
+      if (/^[\\/]{2}/.test(out) && !/^[\\/]{2}[^\\/?.][^\\/]*[\\/]+[^\\/]+/.test(out)) return null;
       return out;
     }
 

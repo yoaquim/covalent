@@ -633,11 +633,15 @@ test('UNC share links are absolute, not joined onto the document folder (Codex P
   assert(isAbsoluteFsPath(String.raw`\\server\share\img.png`), 'images on shares are absolute too');
 });
 
-test('a link to a share is refused from a document that is not on it', () => {
-  const href = renderedHref(String.raw`[x](\\\\evil.example\\s\\next.md)`);
-  assert(linkAction(href, String.raw`C:\docs\a.md`).type === 'ignore', 'local document');
-  assert(linkAction(href, String.raw`\\corp\docs\a.md`).type === 'ignore', 'document on another share');
-  assert(linkAction(href, '/Users/me/a.md').type === 'ignore', 'macOS document');
+// Which shares are allowed is Rust's decision (checked_local_path refuses a share
+// no document was opened from, before touching the disk): a document opened
+// through a mapped drive or a folder link is on a share its path text doesn't show.
+test('a link to a share is left to Rust, which refuses unopened shares', () => {
+  const href = renderedHref(String.raw`[x](\\\\corp\\work\\next.md)`);
+  const r = linkAction(href, String.raw`C:\work\a.md`);
+  assert(r.type === 'markdown' && r.path === String.raw`\\corp\work\next.md`, JSON.stringify(r));
+  const rs = readFileSync(new URL('../src-tauri/src/main.rs', import.meta.url), 'utf-8');
+  assertMatch(/fn open_new_window[\s\S]*?checked_local_path\(/, rs, 'clicked links reach the Rust check');
 });
 
 // Image sources as marked emits them (percent-encoded), resolved by the real helper
@@ -672,21 +676,21 @@ test('UNC image source is decoded and kept absolute (Codex P2)', () => {
   assert(resolveAssetPath(src, String.raw`\\SERVER\Share`) === String.raw`\\server\share\img.png`, 'share names ignore case');
 });
 
-// Opening a path on a network share makes Windows connect to that server and
-// send the user's login token, with no click.
-test('images on another computer\'s share are refused', () => {
+// Device paths never name a plain share, so the page refuses them itself.
+// Shares go on to the localfile protocol, where Rust refuses unopened ones.
+test('images at device paths are refused; share images are left to Rust', () => {
   for (const [src, base] of [
-    [String.raw`\\evil.example\s\a.png`, String.raw`C:\docs`],
-    ['%5C%5Cevil.example%5Cs%5Ca.png', String.raw`C:\docs`],
-    ['/%2Fevil.example/s/a.png', String.raw`C:\docs`],
-    ['%5C/evil.example/s/a.png', String.raw`C:\docs`],
-    [String.raw`\\evil.example\s\a.png`, String.raw`\\corp\docs`],
-    [String.raw`\\evil.example\s\a.png`, '/Users/me/docs'],
     [String.raw`\\?\UNC\evil.example\s\a.png`, String.raw`\\?\UNC\corp\docs`],
     [String.raw`\\.\UNC\evil.example\s\a.png`, String.raw`C:\docs`],
+    [String.raw`\\?\C:\a.png`, String.raw`C:\docs`],
   ]) {
     assert(resolveAssetPath(src, base) === null, `followed ${src} from ${base}: ${resolveAssetPath(src, base)}`);
   }
+  for (const base of [String.raw`Z:\notes`, String.raw`C:\work`, '/Users/me/docs']) {
+    assert(resolveAssetPath('%5C%5Ccorp%5Cwork%5Cimg%5Ca.png', base) === String.raw`\\corp\work\img\a.png`, `from ${base}`);
+  }
+  const rs = readFileSync(new URL('../src-tauri/src/main.rs', import.meta.url), 'utf-8');
+  assertMatch(/fn local_file_response[\s\S]*?checked_local_path\(/, rs, 'pictures reach the Rust check');
 });
 
 test('local images and images on the document\'s own share still resolve', () => {
