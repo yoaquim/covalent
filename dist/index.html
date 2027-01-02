@@ -700,7 +700,7 @@
 
     function isAbsoluteFsPath(path) {
       // POSIX root, Windows drive (C:\ or C:/), or UNC share (\\server\share)
-      return path.startsWith('/') || path.startsWith('\\\\') || /^[a-zA-Z]:[\\/]/.test(path);
+      return path.startsWith('/') || /^\\[\\/]/.test(path) || /^[a-zA-Z]:[\\/]/.test(path);
     }
 
     function safeDecode(s) {
@@ -729,13 +729,22 @@
     // Resolve a decoded link/image path against the current document's directory.
     // A single leading backslash is drive-rooted on Windows: keep the base's drive or UNC share.
     function resolveAgainst(baseDir, rel) {
-      if (isAbsoluteFsPath(rel)) return rel;
-      if (!baseDir) return null;
-      if (rel.startsWith('\\')) {
-        const root = baseDir.match(/^([a-zA-Z]:|[\\/]{2}[^\\/]+[\\/][^\\/]+)/);
-        if (root) return joinPath(root[0] + '\\', rel);
+      let out;
+      if (isAbsoluteFsPath(rel)) out = rel;
+      else if (!baseDir) return null;
+      else {
+        const root = rel.startsWith('\\') && baseDir.match(/^([a-zA-Z]:|[\\/]{2}[^\\/]+[\\/][^\\/]+)/);
+        out = root ? joinPath(root[0] + '\\', rel) : joinPath(baseDir, rel);
       }
-      return joinPath(baseDir, rel);
+      // Opening a path on a network share makes Windows connect to that server
+      // and send the user's login token. Only follow one on the document's own
+      // share; device paths (\\?\, \\.\) never count as one.
+      const share = (p) => {
+        const m = /^[\\/]{2}([^\\/?.][^\\/]*)[\\/]+([^\\/]+)/.exec(p || '');
+        return m ? `${m[1]}\\${m[2]}`.toLowerCase() : null;
+      };
+      if (/^[\\/]{2}/.test(out) && (!share(out) || share(out) !== share(baseDir))) return null;
+      return out;
     }
 
     // --- Link handling ---
@@ -822,9 +831,21 @@
     // A Markdown file can carry raw HTML. The window can reach the Tauri API
     // (file reads included), so nothing that could run script may enter the page.
     function createSanitizer(purify) {
+      // The app's own file-loading address reaches disk (on Windows, a network
+      // share) before any path check; a document never needs to write it itself.
+      const namesAssetHost = (value) => {
+        let v = value;
+        try { v = decodeURIComponent(value); } catch (_) { /* keep it as written */ }
+        v = v.normalize('NFKC').replace(/[\u3002\uff0e\uff61]/g, '.').toLowerCase();
+        return /asset\.localhost|\basset:/.test(v) || /asset%2elocalhost/i.test(value);
+      };
       purify.addHook('uponSanitizeAttribute', (node, data) => {
         const name = data.attrName;
         const tag = node.nodeName;
+        if (namesAssetHost(data.attrValue)) {
+          data.keepAttr = false;
+          return;
+        }
         // Fragment targets: DOMPurify drops ids and names that match document
         // properties ("links", "title"). Only the elements below are exposed on
         // document by name; an id anywhere else can't clobber it or run script.
