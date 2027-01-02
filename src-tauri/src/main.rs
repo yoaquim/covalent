@@ -332,6 +332,16 @@ fn open_new_window(
     create_window(&app, file_path.as_deref(), fragment.as_deref())
 }
 
+// test-first-ok: covered by the reveal wiring test and localfile_refuses_links_to_shares
+/// Shows a file a document links to in Finder or Explorer, checked like a
+/// picture first: the file manager follows a symbolic link to a share.
+#[tauri::command(async)]
+fn reveal_linked_file(path: String) -> Result<(), String> {
+    let shares = OPENED_SHARES.lock().unwrap().clone();
+    let path = checked_local_path(&path, &shares).ok_or_else(|| format!("Refused to show {path}"))?;
+    tauri_plugin_opener::reveal_item_in_dir(path).map_err(|e| e.to_string())
+}
+
 #[cfg(target_os = "macos")]
 fn handle_opened_files(app: &AppHandle, paths: Vec<PathBuf>) {
     let files: Vec<String> = paths
@@ -763,6 +773,7 @@ fn main() {
             read_file,
             get_opened_files,
             open_new_window,
+            reveal_linked_file,
             set_default_md_viewer,
             watch_file
         ]);
@@ -774,6 +785,7 @@ fn main() {
             read_file,
             get_opened_files,
             open_new_window,
+            reveal_linked_file,
             watch_file
         ]);
     }

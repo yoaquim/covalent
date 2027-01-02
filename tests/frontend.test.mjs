@@ -478,9 +478,17 @@ test('relative Markdown links open in a new Covalent window', () => {
   assert(/invoke\('open_new_window',\s*\{\s*filePath:\s*action\.path/.test(html));
 });
 
+// Revealing checks the path first: on Windows the file manager follows a
+// symbolic link to another computer's share.
 test('other relative links are revealed in the file manager, never opened', () => {
-  assert(html.includes('opener.revealItemInDir('));
+  assertMatch(/invoke\('reveal_linked_file',\s*\{\s*path:\s*action\.path\s*\}\)/, html);
+  assert(!html.includes('opener.revealItemInDir('), 'reveal must go through the checked Rust command');
   assert(!html.includes('opener.openPath('));
+  const rs = readFileSync(new URL('../src-tauri/src/main.rs', import.meta.url), 'utf-8');
+  const fn = rs.match(/fn reveal_linked_file\([\s\S]*?\n\}/)?.[0] ?? '';
+  assertMatch(/checked_local_path\([\s\S]*reveal_item_in_dir\(/, fn, 'reveal_linked_file must check before revealing');
+  const handlers = rs.match(/generate_handler!\[[^\]]*\]/g) ?? [];
+  assert(handlers.length === 2 && handlers.every(h => h.includes('reveal_linked_file')), 'registered on every platform');
 });
 
 test('opener plugin is registered in Rust and Cargo.toml', () => {
