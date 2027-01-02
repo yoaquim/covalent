@@ -813,6 +813,7 @@ const HOSTILE = [
   ['svg xlink script link', '<svg><a xlink:href="javascript:alert(1)"><text>x</text></a></svg>', /xlink:href|javascript:/i],
   ['label pressing an app button', '<label for="modal-set">Read</label>', /for=/i],
   ['svg image with a script url', '<svg><image xlink:href="javascript:alert(1)"/></svg>', /javascript:/i],
+  ['text that drags the window', '<div data-tauri-drag-region>text</div>', /drag-region/i],
 ];
 for (const [name, md, bad] of HOSTILE) {
   test(`hostile Markdown is neutralized: ${name}`, () => {
@@ -1032,6 +1033,18 @@ test('Mermaid sanitizes its own output with the same limits, and diagrams cannot
     assert(cfg.dompurifyConfig === sanitizeLimits, 'Mermaid must use SANITIZE_LIMITS');
     assert(cfg.secure && cfg.secure.includes('dompurifyConfig') && cfg.secure.includes('securityLevel'), 'diagram directives could change the limits');
   }
+});
+
+test('diagram tooltips show as text, not HTML', () => {
+  const plainTooltips = extractFn('plainTooltips');
+  const doc = linkDoc('<pre class="mermaid"><svg><g id="n" title="<div style=\'position:fixed;inset:0\'>fake</div> &amp; 1<br>2"></g></svg></pre><p id="p" title="a<b">x</p>');
+  plainTooltips(doc.body);
+  assert(doc.getElementById('n').getAttribute('title') === "&lt;div style='position:fixed;inset:0'>fake&lt;/div> & 1&lt;br>2", doc.getElementById('n').getAttribute('title'));
+  assert(doc.getElementById('p').getAttribute('title') === 'a<b', 'titles outside diagrams must not change');
+});
+
+test('tooltips are made plain right after Mermaid draws', () => {
+  assertMatch(/await mermaid\.run\(\{ querySelector: '\.mermaid', suppressErrors: true \}\);\n\s+plainTooltips\(content\);/, html);
 });
 
 test('inline SVG keeps in-document xlink:href references', () => {

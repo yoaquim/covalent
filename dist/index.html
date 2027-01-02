@@ -652,10 +652,11 @@
     // (diagram labels are added after the page is sanitized). Forms and image
     // maps could navigate the window away from the viewer; <style> could hide
     // it or restyle it into a trap. Popovers and command-opened modal dialogs
-    // draw above the app, and a label's `for` clicks an app control.
+    // draw above the app, a label's `for` clicks an app control, and a drag
+    // region turns text into a handle that moves the window.
     const SANITIZE_LIMITS = {
       FORBID_TAGS: ['form', 'area', 'style'],
-      FORBID_ATTR: ['formaction', 'popover', 'popovertarget', 'popovertargetaction', 'command', 'commandfor', 'for'],
+      FORBID_ATTR: ['formaction', 'popover', 'popovertarget', 'popovertargetaction', 'command', 'commandfor', 'for', 'data-tauri-drag-region'],
     };
 
     // Mermaid's defaults plus dompurifyConfig, so a diagram's directives can't change them.
@@ -871,6 +872,15 @@
       mermaid.initialize(isDark ? mermaidDarkConfig : mermaidLightConfig);
       // suppressErrors: a malformed diagram shows Mermaid's inline error instead of rejecting the render
       await mermaid.run({ querySelector: '.mermaid', suppressErrors: true });
+      plainTooltips(content);
+    }
+
+    // Mermaid shows a node's title as HTML in a tooltip on <body>, outside the
+    // article's box, where styled content could cover the app. Show it as text.
+    function plainTooltips(root) {
+      for (const el of root.querySelectorAll('.mermaid [title]')) {
+        el.setAttribute('title', el.getAttribute('title').replace(/</g, '&lt;'));
+      }
     }
 
     // --- File handling ---
