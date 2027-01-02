@@ -824,7 +824,11 @@
       for (const img of imgs) {
         const abs = resolveAssetPath(img.getAttribute('src'), baseDir);
         // The app's own protocol: it refuses network-share paths before touching the disk.
-        if (abs) img.src = window.__TAURI__.core.convertFileSrc(abs, 'localfile');
+        // The localfile address is another origin and sends no CORS header.
+        if (abs) {
+          img.removeAttribute('crossorigin');
+          img.src = window.__TAURI__.core.convertFileSrc(abs, 'localfile');
+        }
       }
     }
 
@@ -835,15 +839,22 @@
       // The app's file-loading addresses (its own localfile protocol, and
       // Tauri's asset protocol) are for the viewer to write, never a document.
       const namesAssetHost = (value) => {
-        let v = value;
-        try { v = decodeURIComponent(value); } catch (_) { /* keep it as written */ }
-        v = v.normalize('NFKC').replace(/[\u3002\uff0e\uff61]/g, '.').toLowerCase();
-        return /(asset|localfile)\.localhost|\b(asset|localfile):/.test(v) || /(asset|localfile)%2elocalhost/i.test(value);
+        let v;
+        // One bad escape fails the full decode; still read the ASCII ones.
+        try { v = decodeURIComponent(value); }
+        catch (_) { v = value.replace(/%([0-7][0-9a-f])/gi, (_m, h) => String.fromCharCode(parseInt(h, 16))); }
+        // The browser drops these from a host name, so they can't hide one.
+        v = v.replace(/[\t\n\r\u00ad\u200b-\u200d\u2060\ufeff]/g, '')
+          .normalize('NFKC').replace(/[\u3002\uff0e\uff61]/g, '.').toLowerCase();
+        // The scheme counts where an address starts: the value, a srcset entry, or CSS url().
+        return /(asset|localfile)\.localhost|(^|[\s,('"])(asset|localfile):/.test(v) || /(asset|localfile)%2elocalhost/i.test(value);
       };
       purify.addHook('uponSanitizeAttribute', (node, data) => {
         const name = data.attrName;
         const tag = node.nodeName;
-        if (namesAssetHost(data.attrValue)) {
+        // alt and title load nothing, and a click on a link goes through the link handler.
+        const loadsNothing = name === 'alt' || name === 'title' || (name === 'href' && tag.toLowerCase() === 'a');
+        if (!loadsNothing && namesAssetHost(data.attrValue)) {
           data.keepAttr = false;
           return;
         }

@@ -641,6 +641,22 @@ test('resolveAssetPath is used by rewriteRelativeAssets', () => {
   assert(fn && fn[0].includes('resolveAssetPath('));
 });
 
+// The localfile address is another origin and sends no CORS header, so an image
+// asking for CORS would be blocked; a local file doesn't need it.
+test('local images drop crossorigin when they move to the localfile protocol', () => {
+  const doc = new (createRequire(import.meta.url)('jsdom').JSDOM)('<div id="c"><img crossorigin="anonymous" src="pic.png"><img crossorigin="anonymous" src="https://example.com/a.png"></div>').window.document;
+  const rewrite = extractFn('rewriteRelativeAssets', {
+    content: doc.getElementById('c'),
+    resolveAssetPath,
+    window: { __TAURI__: { core: { convertFileSrc: (p, s) => `http://${s}.localhost/${encodeURIComponent(p)}` } } },
+  });
+  rewrite('/Users/me/docs');
+  const [local, remote] = doc.querySelectorAll('img');
+  assert(local.src.startsWith('http://localfile.localhost/'), local.src);
+  assert(!local.hasAttribute('crossorigin'), 'local image kept crossorigin');
+  assert(remote.getAttribute('crossorigin') === 'anonymous', 'a web image is left alone');
+});
+
 test('UNC image source is decoded and kept absolute (Codex P2)', () => {
   const src = renderedSrc(String.raw`![x](\\\\server\\share\\img.png)`);
   assert(src === '%5C%5Cserver%5Cshare%5Cimg.png', 'renderer output changed: ' + src);
@@ -875,6 +891,11 @@ const HOSTILE = [
   ['localfile address in an image', '<img src="http://localfile.localhost/%5C%5Cevil.example%5Cs%5Ca.png">', /localfile/i],
   ['localfile address in css', '<div style="background:url(http://localfile.localhost/C%3A%5Cx.png)">x</div>', /localfile/i],
   ['encoded localfile host', '<img srcset="http://localfile%2Elocalhost/C%3A%5Cx.png 2x">', /localfile/i],
+  // The browser drops tabs, newlines and soft hyphens from a host name, and one
+  // bad escape must not stop the others from being read.
+  ['newline inside the localfile host', '<img src="http://local&#10;file.localhost/C%3A%5Cx.png">', /file\.localhost/i],
+  ['soft hyphen inside the localfile host', '<img src="http://local\u00ADfile.localhost/C%3A%5Cx.png">', /file\.localhost/i],
+  ['escaped host beside a bad escape', '<img src="http://local%66ile.localhost/C%3A%5C%FF.png">', /ile\.localhost/i],
 ];
 for (const [name, md, bad] of HOSTILE) {
   test(`hostile Markdown is neutralized: ${name}`, () => {
@@ -882,6 +903,17 @@ for (const [name, md, bad] of HOSTILE) {
     assertNoMatch(bad, out, `survived sanitizing: ${out}`);
   });
 }
+
+// Only an address that loads something is checked for the app's own hosts;
+// ordinary words and web links that happen to contain "asset:" stay.
+test('text and web links mentioning "asset:" are kept', () => {
+  const out = sanitize('<img src="pic.png" alt="Asset: logo" title="localfile: demo"><a href="https://example.com/docs/asset:42">docs</a>');
+  assertMatch(/alt="Asset: logo"/, out);
+  assertMatch(/title="localfile: demo"/, out);
+  assertMatch(/href="https:\/\/example\.com\/docs\/asset:42"/, out);
+  const img = sanitize('<img src="https://cdn.example/asset:42.png">');
+  assertMatch(/src="https:\/\/cdn\.example\/asset:42\.png"/, img, 'a web address with asset: in its path');
+});
 
 test('rendered Markdown only reaches the page through the sanitizer', () => {
   assertNoMatch(/innerHTML\s*=\s*marked\.parse/, html, 'marked output must not go straight into innerHTML');
