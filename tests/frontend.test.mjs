@@ -8,15 +8,18 @@ const BLOCK_MATCH = /^\$\$([\s\S]+?)\$\$/;
 let passed = 0;
 let failed = 0;
 
+const pendingTests = [];
+
 function test(name, fn) {
+  const pass = () => { passed++; console.log(`  ✓ ${name}`); };
+  const fail = (e) => { failed++; console.log(`  ✗ ${name}`); console.log(`    ${e.message}`); };
   try {
-    fn();
-    passed++;
-    console.log(`  ✓ ${name}`);
+    const result = fn();
+    // Async tests are awaited before the summary, so a rejection still fails.
+    if (result && typeof result.then === 'function') pendingTests.push(result.then(pass, fail));
+    else pass();
   } catch (e) {
-    failed++;
-    console.log(`  ✗ ${name}`);
-    console.log(`    ${e.message}`);
+    fail(e);
   }
 }
 
@@ -450,9 +453,9 @@ test('each vendored package directory ships a LICENSE', () => {
 
 console.log('\nLink handling:');
 
-test('content click handler intercepts anchor clicks', () => {
+test('content click handler intercepts link clicks', () => {
   assert(html.includes("content.addEventListener('click'"));
-  assert(html.includes("closest('a[href]')"));
+  assert(html.includes("target.closest('a, [href]')"), 'links are found via closest(\'a, [href]\')');
   assert(html.includes('e.preventDefault()'));
 });
 
@@ -475,6 +478,11 @@ test('opener plugin is registered in Rust and Cargo.toml', () => {
   const toml = readFileSync(new URL('../src-tauri/Cargo.toml', import.meta.url), 'utf-8');
   assert(rs.includes('.plugin(tauri_plugin_opener::init())'));
   assert(/^tauri-plugin-opener\s*=/m.test(toml));
+});
+
+test('a navigation guard keeps every window on the app', () => {
+  const rs = readFileSync(new URL('../src-tauri/src/main.rs', import.meta.url), 'utf-8');
+  assertMatch(/\.plugin\(\s*tauri::plugin::Builder::<tauri::Wry>::new\("navigation-guard"\)\s*\.on_navigation\(\|webview, url\| \{\s*is_app_url\(url\)\s*\|\|\s*is_dev_url\(tauri::is_dev\(\), webview\.config\(\)\.build\.dev_url\.as_ref\(\), url\)\s*\}\)\s*\.build\(\),?\s*\)/, rs);
 });
 
 test('opener:default permission granted to all windows', () => {
@@ -745,7 +753,8 @@ test('a document with no directory yields inert relative links (Codex P2)', () =
 });
 
 test('a broken Mermaid diagram never rejects rendering or skips the file watcher (Codex P2)', () => {
-  assert(html.includes("mermaid.run({ querySelector: '.mermaid', suppressErrors: true })"));
+  const draw = html.match(/    function drawDiagrams\(root\) \{[\s\S]*?\n    \}\n/);
+  assert(draw && /mermaid\.run\(\{[\s\S]*suppressErrors: true,/.test(draw[0]), 'drawDiagrams must run Mermaid with suppressErrors');
   const fn = html.match(/async function openFileFromPath\(filePath\) \{[\s\S]*?\n    \}\n/);
   assert(fn, 'openFileFromPath not found');
   const body = fn[0];
@@ -765,6 +774,335 @@ test('single-backslash links are drive-rooted on Windows (Codex P2)', () => {
   const posix = linkAction(href, '/d/docs/a.md');
   assert(posix.path === '/d/docs/next.md', 'POSIX base keeps joining: ' + JSON.stringify(posix));
   assert(resolveAssetPath('%5Cpic.png', String.raw`C:\docs`) === String.raw`C:\pic.png`);
+});
+
+// --- Sanitizing rendered Markdown ---
+// A Markdown file can carry raw HTML. Rendered output must lose anything that
+// could run script before it enters the page, and keep everything the viewer draws.
+
+console.log('\nSanitizing rendered Markdown:');
+
+const { JSDOM } = createRequire(import.meta.url)('jsdom');
+const requireVendor = createRequire(import.meta.url);
+const sanitizerSrc = html.match(/function createSanitizer\(purify\) \{[\s\S]*?\n    \}\n/);
+const freshPurify = () => requireVendor('../dist/vendor/dompurify/3.5.3/purify.min.js')(new JSDOM('').window);
+const limitsSrc = html.match(/const SANITIZE_LIMITS = \{[\s\S]*?\n    \};\n/);
+const sanitizeLimits = limitsSrc ? new Function(limitsSrc[0] + '\nreturn SANITIZE_LIMITS;')() : null;
+const sanitize = sanitizerSrc && limitsSrc
+  ? new Function(limitsSrc[0] + sanitizerSrc[0] + '\nreturn createSanitizer;')()(freshPurify())
+  : () => { throw new Error('createSanitizer not found in dist/index.html'); };
+const renderSafe = (md) => sanitize(realMarked.parse(md));
+const katexLib = requireVendor('../dist/vendor/katex/0.16.11/katex.min.js');
+const hljsLib = requireVendor('../dist/vendor/highlight.js/11.11.1/highlight.min.js');
+
+const HOSTILE = [
+  ['img onerror', '<img src=x onerror="alert(1)">', /onerror/i],
+  ['script tag', '<script>alert(1)</script>', /<script/i],
+  ['svg onload', '<svg onload="alert(1)"><circle r="1"/></svg>', /onload/i],
+  ['iframe srcdoc', '<iframe srcdoc="<script>alert(1)</script>"></iframe>', /<iframe|srcdoc/i],
+  ['javascript: link', '[click](javascript:alert(1))', /javascript:/i],
+  ['raw javascript: anchor', '<a href="javascript:alert(1)">x</a>', /javascript:/i],
+  ['details ontoggle', '<details open ontoggle="alert(1)"><summary>s</summary></details>', /ontoggle/i],
+  ['object data', '<object data="javascript:alert(1)"></object>', /<object|javascript:/i],
+  ['form action', '<form action="javascript:alert(1)"><button>go</button></form>', /javascript:/i],
+  ['math href', '<math><mi xlink:href="javascript:alert(1)">x</mi></math>', /javascript:/i],
+  ['form to a web page', '<form action="https://evil.example/"><button>go</button></form>', /<form|evil\.example/i],
+  ['form to a local asset page', '<form action="http://asset.localhost/C:/x/a.html"><button>go</button></form>', /<form|asset\.localhost/i],
+  ['button formaction', '<button formaction="https://evil.example/">go</button>', /formaction|evil\.example/i],
+  ['image map area', '<map name="m"><area shape="rect" coords="0,0,9,9" href="https://evil.example/"></map>', /<area|evil\.example/i],
+  ['svg xlink link', '<svg><a xlink:href="https://evil.example/"><text>x</text></a></svg>', /xlink:href|evil\.example/i],
+  ['style block', 'Some text.\n\n<div>x<style>body{display:none}</style></div>', /<style|display:none/i],
+  ['popover over the app', '<button popovertarget="p" popovertargetaction="show">Read</button><div id="p" popover style="position:fixed;inset:0">x</div>', /popover/i],
+  ['modal dialog by command', '<button commandfor="d" command="show-modal">Read</button><dialog id="d">x</dialog>', /command/i],
+  ['svg xlink script link', '<svg><a xlink:href="javascript:alert(1)"><text>x</text></a></svg>', /xlink:href|javascript:/i],
+  ['label pressing an app button', '<label for="modal-set">Read</label>', /for=/i],
+  ['svg image with a script url', '<svg><image xlink:href="javascript:alert(1)"/></svg>', /javascript:/i],
+  ['text that drags the window', '<div data-tauri-drag-region>text</div>', /drag-region/i],
+  ['css that drags the window', '<div style="-webkit-app-region:drag">text</div>', /app-region/i],
+  ['escaped css that drags the window', '<div style="-webkit-app-regi\\6f n:drag">text</div>', /app-regi/i],
+];
+for (const [name, md, bad] of HOSTILE) {
+  test(`hostile Markdown is neutralized: ${name}`, () => {
+    const out = renderSafe(md);
+    assertNoMatch(bad, out, `survived sanitizing: ${out}`);
+  });
+}
+
+test('rendered Markdown only reaches the page through the sanitizer', () => {
+  assertNoMatch(/innerHTML\s*=\s*marked\.parse/, html, 'marked output must not go straight into innerHTML');
+  assertMatch(/content\.innerHTML\s*=\s*sanitizeRendered\(marked\.parse\(md\)\)/, html);
+  assertMatch(/const sanitizeRendered = createSanitizer\(DOMPurify\);/, html);
+});
+
+test('DOMPurify loads from the vendored copy before the app script', () => {
+  const tag = html.indexOf('<script src="vendor/dompurify/3.5.3/purify.min.js"></script>');
+  const app = html.indexOf('<script>\n');
+  assert(tag >= 0, 'vendored DOMPurify script tag missing');
+  assert(app > tag, 'DOMPurify must load before the inline app script');
+});
+
+test('heading ids survive, even ones named like document properties', () => {
+  for (const id of ['links', 'images', 'title', 'location', 'installation']) {
+    const out = sanitize(`<h2 id="${id}">${id}</h2>`);
+    assertMatch(new RegExp(`<h2 id="${id}">`), out, `lost heading id: ${out}`);
+  }
+});
+
+test('keeping heading ids lets nothing else through on headings', () => {
+  const out = sanitize('<h2 id="x" onclick="alert(1)" onmouseover="alert(2)">x</h2>');
+  assertMatch(/<h2 id="x"/, out);
+  assertNoMatch(/onclick|onmouseover/i, out, out);
+});
+
+test('ids on non-heading elements still get DOM clobbering protection', () => {
+  const out = sanitize('<img name="getElementById" id="cookie" src="x.png">');
+  assertNoMatch(/getElementById|id="cookie"/, out, out);
+});
+
+test('KaTeX math keeps its markup and inline styles', () => {
+  const math = katexLib.renderToString('\\frac{a}{b}', { displayMode: true, throwOnError: false });
+  const out = sanitize(`<div class="math-block">${math}</div>`);
+  assertMatch(/class="katex-display"/, out);
+  assertMatch(/<math/, out, 'MathML dropped');
+  assertMatch(/style="[^"]+"/, out, 'KaTeX inline styles dropped');
+});
+
+test('Mermaid source survives for mermaid.run to draw', () => {
+  const out = sanitize('<pre class="mermaid">graph TD\n  A--&gt;B</pre>');
+  assertMatch(/<pre class="mermaid">graph TD\n  A--&gt;B<\/pre>/, out, out);
+});
+
+test('highlight.js markup keeps its classes', () => {
+  const code = hljsLib.highlight('const x = 1;', { language: 'javascript' }).value;
+  const out = sanitize(`<pre><code class="hljs language-javascript">${code}</code></pre>`);
+  assertMatch(/class="hljs language-javascript"/, out);
+  assertMatch(/class="hljs-keyword"/, out);
+});
+
+test('links, fragments and local images keep working', () => {
+  const out = renderSafe('[site](https://example.com) [doc](other.md#setup) [top](#intro) ![pic](img/a.png) ![d](data:image/png;base64,iVBORw0KGgo=)');
+  for (const bit of ['href="https://example.com"', 'href="other.md#setup"', 'href="#intro"', 'src="img/a.png"', 'src="data:image/png;base64,iVBORw0KGgo="']) {
+    assert(out.includes(bit), `lost ${bit}: ${out}`);
+  }
+});
+
+test('plain GFM survives: tables, task lists, strikethrough', () => {
+  const out = renderSafe('| a | b |\n|---|---|\n| 1 | 2 |\n\n- [x] done\n\n~~gone~~');
+  assertMatch(/<table>/, out);
+  assertMatch(/<input[^>]*checked[^>]*type="checkbox"|<input[^>]*type="checkbox"[^>]*checked/, out, out);
+  assertMatch(/<del>gone<\/del>/, out);
+});
+
+test('Windows drive paths keep their link and image targets', () => {
+  const out = renderSafe(String.raw`[a](C:/docs/next.md) [b](C:\docs\next.md) ![c](C:/pics/a.png) ![d](D:\pics\b.png)`);
+  for (const bit of ['href="C:/docs/next.md"', 'href="C:%5Cdocs%5Cnext.md"', 'src="C:/pics/a.png"', 'src="D:%5Cpics%5Cb.png"']) {
+    assert(out.includes(bit), `lost ${bit}: ${out}`);
+  }
+  const href = out.match(/href="(C:%5C[^"]*)"/)[1];
+  const action = linkAction(href, String.raw`C:\docs\a.md`);
+  assert(action.type === 'markdown' && action.path === String.raw`C:\docs\next.md`, JSON.stringify(action));
+});
+
+test('drive-path exception never admits a script scheme', () => {
+  const out = sanitize('<a href="javascript:alert(1)">x</a><img src="vbscript:msgbox(1)"><a href="c:javascript:alert(1)">y</a>');
+  assertNoMatch(/javascript:|vbscript:/i, out, out);
+});
+
+const renderCode = extractFn('renderCode', { hljs: hljsLib, escapeHtml: extractFn('escapeHtml') });
+
+test('Mermaid source keeps <<choice>> markers and <angle> label text', () => {
+  const src = 'stateDiagram-v2\n  state pick <<choice>>\n  A["GET /<id>"] --> pick';
+  const out = sanitize(renderCode({ text: src, lang: 'mermaid' }));
+  const dom = new JSDOM(`<body>${out}</body>`).window.document;
+  const pre = dom.querySelector('pre.mermaid');
+  assert(pre, 'no pre.mermaid: ' + out);
+  assert(pre.textContent === src, 'mermaid source changed: ' + JSON.stringify(pre.textContent));
+});
+
+test('code in an unknown language shows as text, not HTML', () => {
+  const out = sanitize(renderCode({ text: '<b>bold</b> & <i>x</i>', lang: 'not-a-language' }));
+  const code = new JSDOM(`<body>${out}</body>`).window.document.querySelector('pre code');
+  assert(code && code.textContent === '<b>bold</b> & <i>x</i>', out);
+});
+
+test('alt and title text containing --> survive', () => {
+  const out = renderSafe('![A --> B](x.png "t --> u")');
+  const img = new JSDOM(`<body>${out}</body>`).window.document.querySelector('img');
+  assert(img.getAttribute('alt') && img.getAttribute('alt').startsWith('A --'), 'alt lost: ' + out);
+  assert(img.getAttribute('title') && img.getAttribute('title').startsWith('t --'), 'title lost: ' + out);
+  assertNoMatch(/-->/, out, 'a literal --> must not reach the page inside an attribute');
+});
+
+test('alt and title text containing ]> or a closing tag survive', () => {
+  for (const [alt, title] of [['arr[i]>0', 'a]>b'], ['see </title> here', 'x </textarea> y'], ['A --!> B', 'c</style>d']]) {
+    const out = sanitize(`<img src="x.png" alt="${alt.replace(/</g, '&lt;').replace(/>/g, '&gt;')}" title="${title.replace(/</g, '&lt;').replace(/>/g, '&gt;')}">`);
+    const img = new JSDOM(`<body>${out}</body>`).window.document.querySelector('img');
+    assert(img.hasAttribute('alt') && img.hasAttribute('title'), `lost alt/title for ${alt} / ${title}: ${out}`);
+    assert(img.getAttribute('alt').replace(/\s/g, '') === alt.replace(/\s/g, ''), 'alt text changed: ' + img.getAttribute('alt'));
+  }
+});
+
+test('anchor targets keep their id and name, even reserved ones', () => {
+  const out = sanitize('<a name="links"></a><a id="title"></a>');
+  assertMatch(/<a name="links">/, out, out);
+  assertMatch(/<a id="title">/, out, out);
+});
+
+test('ids survive on ordinary elements, not on ones document exposes by name', () => {
+  const out = sanitize('<p id="images">p</p><details id="links"><summary>s</summary></details><div id="title">d</div><img id="forms" src="a.png">');
+  for (const bit of ['<p id="images">', '<details id="links">', '<div id="title">']) assert(out.includes(bit), `lost ${bit}: ${out}`);
+  assertNoMatch(/id="forms"/, out, out);
+});
+
+const linkHref = extractFn('linkHref');
+const linkDoc = (body) => new JSDOM(`<body>${body}</body>`).window.document;
+
+test('link clicks are caught on SVG xlink:href links (Mermaid click)', () => {
+  const doc = linkDoc('<svg><a xlink:href="https://evil.example/"><g><text id="t">A</text></g></a></svg>');
+  assert(linkHref(doc.getElementById('t')) === 'https://evil.example/', 'xlink:href link not caught');
+});
+
+test('link clicks are caught on MathML href', () => {
+  const doc = linkDoc('<math><mi id="m" href="https://evil.example/">x</mi></math>');
+  assert(linkHref(doc.getElementById('m')) === 'https://evil.example/', 'MathML href not caught');
+});
+
+test('link clicks still resolve plain anchors and ignore non-links', () => {
+  const doc = linkDoc('<p><a href="other.md#x"><b id="b">go</b></a> <span id="s">text</span></p>');
+  assert(linkHref(doc.getElementById('b')) === 'other.md#x');
+  assert(linkHref(doc.getElementById('s')) === null);
+});
+
+test('an inner fragment href cannot hide the outer link', () => {
+  const doc = linkDoc('<a href="https://evil.example/"><span id="s" href="#">Read more</span></a>');
+  assert(linkHref(doc.getElementById('s')) === 'https://evil.example/', 'outer link hidden by inner href');
+});
+
+test('an inner SVG <a> without href cannot hide the outer link', () => {
+  const doc = linkDoc('<a href="https://evil.example/"><svg><a><text id="t">x</text></a></svg></a>');
+  assert(linkHref(doc.getElementById('t')) === 'https://evil.example/', 'outer link hidden by inner <a>');
+});
+
+test('an outer fragment does not hide an inner link', () => {
+  const doc = linkDoc('<a href="#top"><svg><a xlink:href="https://evil.example/"><text id="t">x</text></a></svg></a>');
+  assert(linkHref(doc.getElementById('t')) === 'https://evil.example/');
+});
+
+test('an SVG picture inside a link is not taken for the link', () => {
+  const doc = linkDoc('<a href="https://site.example/"><svg><image id="i" href="https://cdn.example/p.png"/></svg></a>');
+  assert(linkHref(doc.getElementById('i')) === 'https://site.example/', 'picture address taken for the link');
+});
+
+test('an SVG picture with no link around it is not a link', () => {
+  const doc = linkDoc('<svg><image id="i" href="https://cdn.example/p.png"/></svg>');
+  assert(linkHref(doc.getElementById('i')) === null);
+});
+
+test('in-page links still resolve to their fragment', () => {
+  const doc = linkDoc('<p><a href="#usage"><b id="b">usage</b></a></p>');
+  assert(linkHref(doc.getElementById('b')) === '#usage');
+});
+
+test('the click handler routes every link through linkHref', () => {
+  assertMatch(/content\.addEventListener\('click', \(e\) => \{\n\s+const href = linkHref\(e\.target\);/, html);
+  assertNoMatch(/closest\('a\[href\]'\)/, html, 'old a[href]-only matching remains');
+});
+
+test('document content is boxed in so it cannot cover the app', () => {
+  const rule = html.match(/\n    \.markdown-body \{[^}]*\}/);
+  assert(rule, '.markdown-body rule not found');
+  // A transform boxes in fixed-position content; contain: layout would also
+  // turn wide content's overflow into unscrollable ink overflow.
+  assertMatch(/transform:\s*translate\(0\)/, rule[0]);
+  assertNoMatch(/contain:\s*layout/, rule[0], 'contain: layout cuts off wide content');
+});
+
+test('print drops the transform so pages break normally', () => {
+  const print = html.match(/@media print \{[\s\S]*?\n    \}/);
+  assert(print, '@media print block not found');
+  const rule = print[0].match(/\.markdown-body \{[^}]*\}/);
+  assert(rule, 'print .markdown-body rule not found');
+  assertMatch(/transform:\s*none !important/, rule[0]);
+});
+
+test('inline SVG keeps embedded pictures', () => {
+  const out = sanitize('<svg><image xlink:href="data:image/png;base64,iVBORw0KGgo="/></svg>');
+  assertMatch(/<image xlink:href="data:image\/png;base64,iVBORw0KGgo="/, out, out);
+});
+
+test('Mermaid sanitizes its own output with the same limits, and diagrams cannot loosen them', () => {
+  assert(sanitizeLimits, 'SANITIZE_LIMITS not found in dist/index.html');
+  const cfgSrc = html.match(/const MERMAID_SECURE = [\s\S]*?\n    const mermaidDarkConfig = \{[\s\S]*?\n    \};\n/);
+  assert(cfgSrc, 'Mermaid configs not found');
+  const [light, dark] = new Function('SANITIZE_LIMITS', cfgSrc[0] + '\nreturn [mermaidLightConfig, mermaidDarkConfig];')(sanitizeLimits);
+  for (const cfg of [light, dark]) {
+    assert(cfg.dompurifyConfig === sanitizeLimits, 'Mermaid must use SANITIZE_LIMITS');
+    assert(cfg.secure && cfg.secure.includes('dompurifyConfig') && cfg.secure.includes('securityLevel'), 'diagram directives could change the limits');
+  }
+});
+
+test('diagram tooltips show as text, not HTML', () => {
+  const plainTooltips = extractFn('plainTooltips');
+  const doc = linkDoc('<pre class="mermaid"><svg><g id="n" title="<div style=\'position:fixed;inset:0\'>fake</div> &amp; 1<br>2"></g></svg></pre><p id="p" title="a<b">x</p>');
+  plainTooltips(doc.body);
+  assert(doc.getElementById('n').getAttribute('title') === "&lt;div style='position:fixed;inset:0'>fake&lt;/div> & 1&lt;br>2", doc.getElementById('n').getAttribute('title'));
+  assert(doc.getElementById('p').getAttribute('title') === 'a<b', 'titles outside diagrams must not change');
+});
+
+// Stands in for mermaid.run with the contract of the vendored bundle: each
+// diagram is drawn, then `await postRenderCallback(id)`, then its tooltips are
+// bound (reading title then). A label image that never loads stops the run.
+function hangingMermaid(seen) {
+  return {
+    run: async ({ querySelector, postRenderCallback }) => {
+      const nodes = [...seenDoc.querySelectorAll(querySelector)];
+      for (const [i, node] of nodes.entries()) {
+        if (node.dataset.hang) return new Promise(() => {});
+        node.innerHTML = `<svg><g title="${node.dataset.tip}"></g></svg>`;
+        if (postRenderCallback) await postRenderCallback(`mermaid-${i}`);
+        seen.push(node.querySelector('[title]').getAttribute('title'));
+      }
+    },
+  };
+}
+let seenDoc;
+
+test('each diagram gets plain tooltips before they are bound, even if a later one never finishes', async () => {
+  seenDoc = linkDoc('<pre class="mermaid" data-tip="&lt;div style=\'position:fixed\'&gt;fake&lt;/div&gt;"></pre><pre class="mermaid" data-hang="1"></pre>');
+  const seen = [];
+  const plainTooltips = extractFn('plainTooltips');
+  const drawDiagrams = extractFn('drawDiagrams', { mermaid: hangingMermaid(seen), plainTooltips });
+  drawDiagrams(seenDoc.body);
+  await new Promise(r => setTimeout(r, 20));
+  assert(seen.length === 1, 'first diagram not bound: ' + seen.length);
+  assert(seen[0] === "&lt;div style='position:fixed'>fake&lt;/div>", 'tooltip bound as HTML: ' + seen[0]);
+});
+
+test('rendering draws diagrams through drawDiagrams', () => {
+  assertMatch(/await drawDiagrams\(content\);/, html);
+  assert((html.match(/mermaid\.run\(/g) || []).length === 1, 'mermaid.run must only be called from drawDiagrams');
+});
+
+test("a document's drag-bar class does not get the app's drag region", () => {
+  assertMatch(/\n    body > \.drag-bar \{[^}]*-webkit-app-region: drag;/, html);
+  assertNoMatch(/\n    \.drag-bar \{/, html, 'unscoped .drag-bar rule would apply to document content');
+});
+
+test('inline styles without app-region keep working', () => {
+  const out = sanitize('<span style="height:0.6833em;vertical-align:-0.05em;color:red">x</span>');
+  assertMatch(/style="height:0.6833em;vertical-align:-0.05em;color:red"/, out, out);
+});
+
+test('inline SVG keeps in-document xlink:href references', () => {
+  const out = sanitize('<svg><linearGradient id="a"><stop offset="0"/></linearGradient><linearGradient id="b" xlink:href="#a"/></svg>');
+  assertMatch(/<lineargradient id="b" xlink:href="#a"/i, out, out);
+});
+
+test('KaTeX MathML keeps its semantics and annotation', () => {
+  const math = katexLib.renderToString('\\frac{a}{b}', { displayMode: false, throwOnError: false });
+  const out = sanitize(math);
+  assertMatch(/<semantics>/, out, 'semantics dropped');
+  assertMatch(/<annotation encoding="application\/x-tex">\\frac\{a\}\{b\}<\/annotation>/, out, out.slice(0, 400));
 });
 
 // --- Release: tag must match every version file ---
@@ -879,6 +1217,8 @@ test('a tag mismatch tells you to delete the release and its tag', () => {
 });
 
 // --- Summary ---
+
+await Promise.all(pendingTests);
 
 console.log(`\n${passed + failed} tests, ${passed} passed, ${failed} failed\n`);
 process.exit(failed > 0 ? 1 : 0);
