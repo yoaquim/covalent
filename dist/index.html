@@ -800,7 +800,7 @@
           if (t) t.opener.openUrl(action.url);
           else window.open(action.url, '_blank', 'noopener');
         } else if (action.type === 'markdown' && t) {
-          t.core.invoke('open_new_window', { filePath: action.path, fragment: action.fragment });
+          t.core.invoke('open_new_window', { filePath: action.path, fragment: action.fragment, fromLink: true });
         } else if (action.type === 'local' && t) {
           t.opener.revealItemInDir(action.path);
         }

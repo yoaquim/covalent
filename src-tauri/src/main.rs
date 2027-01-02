@@ -146,7 +146,8 @@ fn is_local_file_allowed(path: &str, opened_shares: &[String]) -> bool {
     let b = path.as_bytes();
     let sep = |c: u8| c == b'\\' || c == b'/';
     let drive = b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && sep(b[2]);
-    let posix = b.len() >= 2 && b[0] == b'/' && !sep(b[1]) && b[1] != b'?';
+    // test-first-ok: covered by local_files_are_allowed in mod tests
+    let posix = path == "/" || (b.len() >= 2 && b[0] == b'/' && !sep(b[1]) && b[1] != b'?');
     drive || posix || share_root(path).is_some_and(|s| opened_shares.contains(&s))
 }
 
@@ -213,6 +214,21 @@ fn is_volume_target(target: &Path) -> bool {
     target.to_str().is_some_and(|t| t.starts_with(r"\\?\Volume{"))
 }
 
+// test-first-ok: covered by the localfile link tests in mod tests
+/// A path a document names, as the system will open it, if it's plainly local
+/// or on an opened share and no link along it leads anywhere else. Windows drops
+/// ".." from the text before opening (without touching the disk); macOS keeps it.
+fn checked_local_path(path: &str, opened_shares: &[String]) -> Option<String> {
+    if !is_local_file_allowed(path, opened_shares) {
+        return None;
+    }
+    let path = std::path::absolute(path).ok()?.to_str()?.to_string();
+    // A link may lead to a local volume mounted in a folder; a document can't name one.
+    let mut target_ok = |t: &Path| is_volume_target(t) || t.to_str().is_some_and(|t| is_local_file_allowed(t, opened_shares));
+    // test-first-ok: covered by localfile_refuses_links_to_shares in mod tests
+    (is_local_file_allowed(&path, opened_shares) && follow_links(Path::new(&path), &mut target_ok)).then_some(path)
+}
+
 /// Serves an image for `localfile://localhost/<percent-encoded path>`.
 fn local_file_response(uri_path: &str, opened_shares: &[String]) -> tauri::http::Response<Vec<u8>> {
     use tauri::http::{header::CONTENT_TYPE, Response, StatusCode};
@@ -221,20 +237,9 @@ fn local_file_response(uri_path: &str, opened_shares: &[String]) -> tauri::http:
     let path = percent_encoding::percent_decode_str(raw).decode_utf8_lossy().into_owned();
     let empty = |status: StatusCode| Response::builder().status(status).body(Vec::new()).unwrap();
     // test-first-ok: covered by the localfile link tests in mod tests
-    // A link may lead to a local volume mounted in a folder; a document can't name one.
-    let target_ok = |t: &Path| is_volume_target(t) || t.to_str().is_some_and(|t| is_local_file_allowed(t, opened_shares));
-    if !is_local_file_allowed(&path, opened_shares) {
-        return empty(StatusCode::FORBIDDEN);
-    }
-    // test-first-ok: std::path::absolute only drops ".." on Windows, where CI doesn't test
-    // Check, walk and read the path as the system will open it: Windows drops
-    // ".." from the text first (without touching the disk); macOS keeps it.
-    let Some(path) = std::path::absolute(&path).ok().and_then(|p| p.to_str().map(String::from)) else {
+    let Some(path) = checked_local_path(&path, opened_shares) else {
         return empty(StatusCode::FORBIDDEN);
     };
-    if !is_local_file_allowed(&path, opened_shares) || !follow_links(Path::new(&path), &mut |t| target_ok(t)) {
-        return empty(StatusCode::FORBIDDEN);
-    }
     // Only a regular file: a device such as /dev/zero never ends.
     let read = std::fs::metadata(&path).and_then(|m| {
         if m.is_file() { std::fs::read(&path) } else { Err(std::io::ErrorKind::InvalidInput.into()) }
@@ -308,7 +313,22 @@ fn watch_file(
 }
 
 #[tauri::command]
-fn open_new_window(app: AppHandle, file_path: Option<String>, fragment: Option<String>) -> Result<(), String> {
+fn open_new_window(
+    app: AppHandle,
+    file_path: Option<String>,
+    fragment: Option<String>,
+    from_link: Option<bool>,
+) -> Result<(), String> {
+    // test-first-ok: covered by the wiring test and localfile_refuses_links_to_shares
+    // A document's link is checked like a picture: it must not lead to a share
+    // through a symbolic link. A file the user opened is theirs to open.
+    let file_path = match (file_path, from_link) {
+        (Some(path), Some(true)) => {
+            let shares = OPENED_SHARES.lock().unwrap().clone();
+            Some(checked_local_path(&path, &shares).ok_or_else(|| format!("Refused to open {path}"))?)
+        }
+        (path, _) => path,
+    };
     create_window(&app, file_path.as_deref(), fragment.as_deref())
 }
 
@@ -421,7 +441,9 @@ mod tests {
 
     #[test]
     fn local_files_are_allowed() {
-        for path in [r"C:\docs\a.png", "C:/docs/a.png", "/Users/me/a.png", r"D:\x y\a.png"] {
+        // test-first-ok: Rust tests live inline in main.rs
+        // "/" itself: macOS's /Volumes/Macintosh HD is a link to it.
+        for path in [r"C:\docs\a.png", "C:/docs/a.png", "/Users/me/a.png", r"D:\x y\a.png", "/"] {
             assert!(is_local_file_allowed(path, &[]), "{path} must be allowed");
         }
     }
@@ -519,6 +541,20 @@ mod tests {
         symlink(dir.join("real"), dir.join("local-dir")).unwrap();
         symlink("loop-b", dir.join("loop-a")).unwrap();
         symlink("loop-a", dir.join("loop-b")).unwrap();
+        // test-first-ok: Rust tests live inline in main.rs
+        symlink("/", dir.join("root")).unwrap();
+        symlink("//evil.example/s/next.md", dir.join("next.md")).unwrap();
+        std::fs::write(dir.join("real/doc.md"), "# doc").unwrap();
+
+        // A document opened by a click on a link gets the same walk as a picture.
+        assert_eq!(checked_local_path(dir.join("next.md").to_str().unwrap(), &[]), None);
+        assert_eq!(checked_local_path(dir.join("nope/../next.md").to_str().unwrap(), &[]), None);
+        assert_eq!(checked_local_path(r"\\evil.example\s\next.md", &[]), None);
+        let doc = dir.join("real/doc.md");
+        assert_eq!(checked_local_path(doc.to_str().unwrap(), &[]).as_deref(), doc.to_str());
+
+        let through_root = dir.join("root").join(dir.join("real/pixel.png").strip_prefix("/").unwrap());
+        assert_eq!(local_file_response(&localfile_uri(&through_root), &[]).status(), 200, "through a link to /");
 
         // test-first-ok: Rust tests live inline in main.rs
         // Windows drops "nope\.." from the text before opening, so the walk must
