@@ -700,7 +700,7 @@
 
     function isAbsoluteFsPath(path) {
       // POSIX root, Windows drive (C:\ or C:/), or UNC share (\\server\share)
-      return path.startsWith('/') || path.startsWith('\\\\') || /^[a-zA-Z]:[\\/]/.test(path);
+      return path.startsWith('/') || /^\\[\\/]/.test(path) || /^[a-zA-Z]:[\\/]/.test(path);
     }
 
     function safeDecode(s) {
@@ -729,13 +729,20 @@
     // Resolve a decoded link/image path against the current document's directory.
     // A single leading backslash is drive-rooted on Windows: keep the base's drive or UNC share.
     function resolveAgainst(baseDir, rel) {
-      if (isAbsoluteFsPath(rel)) return rel;
-      if (!baseDir) return null;
-      if (rel.startsWith('\\')) {
-        const root = baseDir.match(/^([a-zA-Z]:|[\\/]{2}[^\\/]+[\\/][^\\/]+)/);
-        if (root) return joinPath(root[0] + '\\', rel);
+      let out;
+      if (isAbsoluteFsPath(rel)) out = rel;
+      else if (!baseDir) return null;
+      else {
+        const root = rel.startsWith('\\') && baseDir.match(/^([a-zA-Z]:|[\\/]{2}[^\\/]+[\\/][^\\/]+)/);
+        out = root ? joinPath(root[0] + '\\', rel) : joinPath(baseDir, rel);
       }
-      return joinPath(baseDir, rel);
+      // Opening a path on a network share makes Windows connect to that server
+      // and send the user's login token. Rust decides which shares are allowed
+      // (only ones a document was opened from, directly or through a folder link;
+      // the share behind a mapped drive isn't known) before touching the disk.
+      // Device paths (\\?\, \\.\) never name a plain share, so they're refused here.
+      if (/^[\\/]{2}/.test(out) && !/^[\\/]{2}[^\\/?.][^\\/]*[\\/]+[^\\/]+/.test(out)) return null;
+      return out;
     }
 
     // --- Link handling ---
@@ -791,9 +798,10 @@
           if (t) t.opener.openUrl(action.url);
           else window.open(action.url, '_blank', 'noopener');
         } else if (action.type === 'markdown' && t) {
-          t.core.invoke('open_new_window', { filePath: action.path, fragment: action.fragment });
+          t.core.invoke('open_new_window', { filePath: action.path, fragment: action.fragment, fromLink: true }).catch((err) => console.error(err));
         } else if (action.type === 'local' && t) {
-          t.opener.revealItemInDir(action.path);
+          // Checked in Rust first: the file manager follows links to a share.
+          t.core.invoke('reveal_linked_file', { path: action.path }).catch((err) => console.error(err));
         }
       } catch (err) {
         // Whatever went wrong, the viewer must not navigate away from the document.
@@ -814,7 +822,12 @@
       const imgs = content.querySelectorAll('img[src]');
       for (const img of imgs) {
         const abs = resolveAssetPath(img.getAttribute('src'), baseDir);
-        if (abs) img.src = window.__TAURI__.core.convertFileSrc(abs);
+        // The app's own protocol: it refuses network-share paths before touching the disk.
+        // The localfile address is another origin and sends no CORS header.
+        if (abs) {
+          img.removeAttribute('crossorigin');
+          img.src = window.__TAURI__.core.convertFileSrc(abs, 'localfile');
+        }
       }
     }
 
@@ -822,9 +835,31 @@
     // A Markdown file can carry raw HTML. The window can reach the Tauri API
     // (file reads included), so nothing that could run script may enter the page.
     function createSanitizer(purify) {
+      // The app's file-loading addresses (its own localfile protocol, and
+      // Tauri's asset protocol) are for the viewer to write, never a document.
+      const namesAssetHost = (value, oneAddress) => {
+        let v;
+        // One bad escape fails the full decode; still read the ASCII ones.
+        try { v = decodeURIComponent(value); }
+        catch (_) { v = value.replace(/%([0-7][0-9a-f])/gi, (_m, h) => String.fromCharCode(parseInt(h, 16))); }
+        // The browser drops these from a host name, so they can't hide one.
+        v = v.replace(/[\t\n\r\u00ad\u200b-\u200d\u2060\ufeff]/g, '')
+          .normalize('NFKC').replace(/[\u3002\uff0e\uff61]/g, '.').toLowerCase();
+        // The scheme counts where an address starts: the value itself (the browser
+        // trims spaces and control characters first), or else a srcset entry or CSS url().
+        const scheme = oneAddress ? /^[\x00-\x20]*(asset|localfile):/ : /(^|[\s,('"])(asset|localfile):/;
+        return /(asset|localfile)\.localhost/.test(v) || scheme.test(v) || /(asset|localfile)%2elocalhost/i.test(value);
+      };
       purify.addHook('uponSanitizeAttribute', (node, data) => {
         const name = data.attrName;
         const tag = node.nodeName;
+        // Text, names and labels load nothing, and a click on a link goes through the link handler.
+        const loadsNothing = /^(alt|title|id|name|class|aria-.+)$/.test(name) || (name === 'href' && tag.toLowerCase() === 'a');
+        const oneAddress = /^(src|href|xlink:href|poster|action|formaction|data)$/.test(name);
+        if (!loadsNothing && namesAssetHost(data.attrValue, oneAddress)) {
+          data.keepAttr = false;
+          return;
+        }
         // Fragment targets: DOMPurify drops ids and names that match document
         // properties ("links", "title"). Only the elements below are exposed on
         // document by name; an id anywhere else can't clobber it or run script.

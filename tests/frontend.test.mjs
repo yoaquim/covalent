@@ -383,15 +383,25 @@ test('rewriteRelativeAssets called from renderMarkdown', () => {
   assert(html.includes('rewriteRelativeAssets(dirname(currentFilePath))'));
 });
 
-test('convertFileSrc used to build asset URL', () => {
-  assert(html.includes('convertFileSrc'));
+test('local images load through the app\'s own localfile protocol', () => {
+  assertMatch(/convertFileSrc\(abs, 'localfile'\)/, html);
+  assert(!/convertFileSrc\([^,)]*\)/.test(html), 'no image may use Tauri\'s built-in asset protocol');
 });
 
-test('assetProtocol enabled in tauri.conf.json', () => {
-  const conf = readFileSync(new URL('../src-tauri/tauri.conf.json', import.meta.url), 'utf-8');
-  const parsed = JSON.parse(conf);
-  assert(parsed.app.security.assetProtocol.enable === true);
-  assert(Array.isArray(parsed.app.security.assetProtocol.scope));
+// Tauri's asset protocol resolves the path on disk before checking its scope,
+// which on Windows already connects to a network share.
+test('Tauri\'s built-in asset protocol is off, in config and in Cargo features', () => {
+  const conf = JSON.parse(readFileSync(new URL('../src-tauri/tauri.conf.json', import.meta.url), 'utf-8'));
+  assert(!conf.app.security.assetProtocol || conf.app.security.assetProtocol.enable !== true, 'assetProtocol still enabled');
+  const toml = readFileSync(new URL('../src-tauri/Cargo.toml', import.meta.url), 'utf-8');
+  assertNoMatch(/protocol-asset/, toml, 'protocol-asset feature still on');
+});
+
+test('the localfile protocol is registered in Rust', () => {
+  const rs = readFileSync(new URL('../src-tauri/src/main.rs', import.meta.url), 'utf-8');
+  assertMatch(/const LOCAL_FILE_SCHEME: &str = "localfile";/, rs);
+  assertMatch(/\.register_asynchronous_uri_scheme_protocol\(LOCAL_FILE_SCHEME,/, rs);
+  assertMatch(/fn read_file\(path: String\) -> Result<String, String> \{\n\s+remember_share\(&path\);/, rs);
 });
 
 // --- Vendored assets (no runtime CDN dependence) ---
@@ -468,9 +478,17 @@ test('relative Markdown links open in a new Covalent window', () => {
   assert(/invoke\('open_new_window',\s*\{\s*filePath:\s*action\.path/.test(html));
 });
 
+// Revealing checks the path first: on Windows the file manager follows a
+// symbolic link to another computer's share.
 test('other relative links are revealed in the file manager, never opened', () => {
-  assert(html.includes('opener.revealItemInDir('));
+  assertMatch(/invoke\('reveal_linked_file',\s*\{\s*path:\s*action\.path\s*\}\)/, html);
+  assert(!html.includes('opener.revealItemInDir('), 'reveal must go through the checked Rust command');
   assert(!html.includes('opener.openPath('));
+  const rs = readFileSync(new URL('../src-tauri/src/main.rs', import.meta.url), 'utf-8');
+  const fn = rs.match(/fn reveal_linked_file\([\s\S]*?\n\}/)?.[0] ?? '';
+  assertMatch(/checked_local_path\([\s\S]*reveal_item_in_dir\(/, fn, 'reveal_linked_file must check before revealing');
+  const handlers = rs.match(/generate_handler!\[[^\]]*\]/g) ?? [];
+  assert(handlers.length === 2 && handlers.every(h => h.includes('reveal_linked_file')), 'registered on every platform');
 });
 
 test('opener plugin is registered in Rust and Cargo.toml', () => {
@@ -610,9 +628,20 @@ test('UNC share links are absolute, not joined onto the document folder (Codex P
   // In Markdown, "\\" is an escaped backslash, so a UNC target is written \\\\server\\share\\next.md
   const href = renderedHref(String.raw`[x](\\\\server\\share\\next.md)`);
   assert(href === '%5C%5Cserver%5Cshare%5Cnext.md', 'renderer output changed: ' + href);
-  const r = linkAction(href, String.raw`C:\docs\a.md`);
+  const r = linkAction(href, String.raw`\\server\share\docs\a.md`);
   assert(r.type === 'markdown' && r.path === String.raw`\\server\share\next.md`, JSON.stringify(r));
   assert(isAbsoluteFsPath(String.raw`\\server\share\img.png`), 'images on shares are absolute too');
+});
+
+// Which shares are allowed is Rust's decision (checked_local_path refuses a share
+// no document was opened from, before touching the disk): a document opened
+// through a folder link is on a share its path text doesn't show.
+test('a link to a share is left to Rust, which refuses unopened shares', () => {
+  const href = renderedHref(String.raw`[x](\\\\corp\\work\\next.md)`);
+  const r = linkAction(href, String.raw`C:\work\a.md`);
+  assert(r.type === 'markdown' && r.path === String.raw`\\corp\work\next.md`, JSON.stringify(r));
+  const rs = readFileSync(new URL('../src-tauri/src/main.rs', import.meta.url), 'utf-8');
+  assertMatch(/fn open_new_window[\s\S]*?checked_local_path\(/, rs, 'clicked links reach the Rust check');
 });
 
 // Image sources as marked emits them (percent-encoded), resolved by the real helper
@@ -624,10 +653,52 @@ test('resolveAssetPath is used by rewriteRelativeAssets', () => {
   assert(fn && fn[0].includes('resolveAssetPath('));
 });
 
+// The localfile address is another origin and sends no CORS header, so an image
+// asking for CORS would be blocked; a local file doesn't need it.
+test('local images drop crossorigin when they move to the localfile protocol', () => {
+  const doc = new (createRequire(import.meta.url)('jsdom').JSDOM)('<div id="c"><img crossorigin="anonymous" src="pic.png"><img crossorigin="anonymous" src="https://example.com/a.png"></div>').window.document;
+  const rewrite = extractFn('rewriteRelativeAssets', {
+    content: doc.getElementById('c'),
+    resolveAssetPath,
+    window: { __TAURI__: { core: { convertFileSrc: (p, s) => `http://${s}.localhost/${encodeURIComponent(p)}` } } },
+  });
+  rewrite('/Users/me/docs');
+  const [local, remote] = doc.querySelectorAll('img');
+  assert(local.src.startsWith('http://localfile.localhost/'), local.src);
+  assert(!local.hasAttribute('crossorigin'), 'local image kept crossorigin');
+  assert(remote.getAttribute('crossorigin') === 'anonymous', 'a web image is left alone');
+});
+
 test('UNC image source is decoded and kept absolute (Codex P2)', () => {
   const src = renderedSrc(String.raw`![x](\\\\server\\share\\img.png)`);
   assert(src === '%5C%5Cserver%5Cshare%5Cimg.png', 'renderer output changed: ' + src);
-  assert(resolveAssetPath(src, String.raw`C:\docs`) === String.raw`\\server\share\img.png`);
+  assert(resolveAssetPath(src, String.raw`\\server\share\docs`) === String.raw`\\server\share\img.png`);
+  assert(resolveAssetPath(src, String.raw`\\SERVER\Share`) === String.raw`\\server\share\img.png`, 'share names ignore case');
+});
+
+// Device paths never name a plain share, so the page refuses them itself.
+// Shares go on to the localfile protocol, where Rust refuses unopened ones.
+test('images at device paths are refused; share images are left to Rust', () => {
+  for (const [src, base] of [
+    [String.raw`\\?\UNC\evil.example\s\a.png`, String.raw`\\?\UNC\corp\docs`],
+    [String.raw`\\.\UNC\evil.example\s\a.png`, String.raw`C:\docs`],
+    [String.raw`\\?\C:\a.png`, String.raw`C:\docs`],
+  ]) {
+    assert(resolveAssetPath(src, base) === null, `followed ${src} from ${base}: ${resolveAssetPath(src, base)}`);
+  }
+  for (const base of [String.raw`Z:\notes`, String.raw`C:\work`, '/Users/me/docs']) {
+    assert(resolveAssetPath('%5C%5Ccorp%5Cwork%5Cimg%5Ca.png', base) === String.raw`\\corp\work\img\a.png`, `from ${base}`);
+  }
+  const rs = readFileSync(new URL('../src-tauri/src/main.rs', import.meta.url), 'utf-8');
+  assertMatch(/fn local_file_response[\s\S]*?checked_local_path\(/, rs, 'pictures reach the Rust check');
+});
+
+test('local images and images on the document\'s own share still resolve', () => {
+  assert(resolveAssetPath('pic.png', String.raw`C:\docs`) === String.raw`C:\docs\pic.png`);
+  assert(resolveAssetPath('C:/img/a.png', String.raw`C:\docs`) === 'C:/img/a.png');
+  assert(resolveAssetPath('/Users/me/a.png', '/Users/me/docs') === '/Users/me/a.png');
+  assert(resolveAssetPath(String.raw`..\img\a.png`, String.raw`\\corp\docs\notes`) === String.raw`\\corp\docs\img\a.png`);
+  assert(resolveAssetPath(String.raw`\\corp\docs\img\a.png`, String.raw`\\corp\docs\notes`) === String.raw`\\corp\docs\img\a.png`);
 });
 
 test('image filename with spaces is decoded before joining', () => {
@@ -662,6 +733,20 @@ test('linkAction carries the fragment for markdown links', () => {
 
 test('click handler passes the fragment to open_new_window', () => {
   assert(/invoke\('open_new_window',\s*\{\s*filePath:\s*action\.path,\s*fragment:\s*action\.fragment/.test(html));
+});
+
+// A clicked link is checked like a picture (links leading to a share are refused);
+// a file the user opened from Finder or Explorer is not.
+test('a clicked document link is marked as coming from a document', () => {
+  // Rust may refuse it; the rejection is handled, not left unhandled.
+  assertMatch(/invoke\('open_new_window',\s*\{\s*filePath:\s*action\.path,\s*fragment:\s*action\.fragment,\s*fromLink:\s*true\s*\}\)\.catch\(/, html);
+  assertMatch(/invoke\('open_new_window',\s*\{\s*filePath:\s*event\.payload\s*\}/, html, 'a file opened by the user stays unmarked');
+  const rs = readFileSync(new URL('../src-tauri/src/main.rs', import.meta.url), 'utf-8');
+  assertMatch(/fn open_new_window\([^)]*from_link: Option<bool>/, rs);
+  // Tauri: creating a window in a synchronous command deadlocks on Windows;
+  // async also keeps the link walk off the main thread.
+  assertMatch(/#\[tauri::command\(async\)\]\s*fn open_new_window\(/, rs);
+  assertMatch(/from_link[\s\S]*checked_local_path\(/, rs.match(/fn open_new_window[\s\S]*?\n\}/)?.[0] ?? '', 'a clicked link is checked before its window opens');
 });
 
 test('new windows receive and scroll to the initial fragment', () => {
@@ -820,6 +905,23 @@ const HOSTILE = [
   ['text that drags the window', '<div data-tauri-drag-region>text</div>', /drag-region/i],
   ['css that drags the window', '<div style="-webkit-app-region:drag">text</div>', /app-region/i],
   ['escaped css that drags the window', '<div style="-webkit-app-regi\\6f n:drag">text</div>', /app-regi/i],
+  // The file-loading address itself, written into the file, reaches disk (and on
+  // Windows a network share) before anything else can check the path.
+  ['asset address in an image', '<img src="http://asset.localhost/%5C%5Cevil.example%5Cs%5Ca.png">', /asset/i],
+  ['asset address in srcset', '<img srcset="https://asset.localhost/%5C%5Cevil.example%5Cs%5Ca.png 2x">', /asset/i],
+  ['asset address in css', '<div style="background:url(http://asset.localhost/%5C%5Cevil.example%5Cs%5Ca.png)">x</div>', /asset/i],
+  ['asset address in an svg image', '<svg><image href="http://asset.localhost/%5C%5Cevil.example%5Cs%5Ca.png"/></svg>', /asset/i],
+  ['encoded asset host', '<img src="http://asset%2Elocalhost/%5C%5Cevil.example%5Cs%5Ca.png">', /asset/i],
+  ['full-width dot in asset host', '<img src="http://asset\uFF0Elocalhost/%5C%5Cevil.example%5Cs%5Ca.png">', /asset/i],
+  ['asset scheme', '<img src="asset://localhost/%2FUsers%2Fme%2Fa.png">', /asset/i],
+  ['localfile address in an image', '<img src="http://localfile.localhost/%5C%5Cevil.example%5Cs%5Ca.png">', /localfile/i],
+  ['localfile address in css', '<div style="background:url(http://localfile.localhost/C%3A%5Cx.png)">x</div>', /localfile/i],
+  ['encoded localfile host', '<img srcset="http://localfile%2Elocalhost/C%3A%5Cx.png 2x">', /localfile/i],
+  // The browser drops tabs, newlines and soft hyphens from a host name, and one
+  // bad escape must not stop the others from being read.
+  ['newline inside the localfile host', '<img src="http://local&#10;file.localhost/C%3A%5Cx.png">', /file\.localhost/i],
+  ['soft hyphen inside the localfile host', '<img src="http://local\u00ADfile.localhost/C%3A%5Cx.png">', /file\.localhost/i],
+  ['escaped host beside a bad escape', '<img src="http://local%66ile.localhost/C%3A%5C%FF.png">', /ile\.localhost/i],
 ];
 for (const [name, md, bad] of HOSTILE) {
   test(`hostile Markdown is neutralized: ${name}`, () => {
@@ -827,6 +929,25 @@ for (const [name, md, bad] of HOSTILE) {
     assertNoMatch(bad, out, `survived sanitizing: ${out}`);
   });
 }
+
+// Only an address that loads something is checked for the app's own hosts;
+// ordinary words and web links that happen to contain "asset:" stay.
+test('text and web links mentioning "asset:" are kept', () => {
+  const out = sanitize('<img src="pic.png" alt="Asset: logo" title="localfile: demo"><a href="https://example.com/docs/asset:42">docs</a>');
+  assertMatch(/alt="Asset: logo"/, out);
+  assertMatch(/title="localfile: demo"/, out);
+  assertMatch(/href="https:\/\/example\.com\/docs\/asset:42"/, out);
+  const img = sanitize('<img src="https://cdn.example/asset:42.png">');
+  assertMatch(/src="https:\/\/cdn\.example\/asset:42\.png"/, img, 'a web address with asset: in its path');
+  // Names and labels load nothing.
+  const named = sanitize('<h2 id="asset:42">h</h2><a name="asset:42"></a><p aria-label="Asset: logo" class="asset:x">p</p>');
+  for (const kept of [/id="asset:42"/, /name="asset:42"/, /aria-label="Asset: logo"/, /class="asset:x"/]) assertMatch(kept, named);
+  // src holds one address, so only its start can name a scheme.
+  for (const src of ['https://cdn.example/w_100,asset:42.png', 'Diagram%20(asset:%20logo).png']) {
+    assertMatch(/src=/, sanitize(`<img src="${src}">`), `lost src ${src}`);
+  }
+  assertNoMatch(/src=/, sanitize('<img src=" localfile://localhost/C%3A%5Cx.png">'), 'a scheme after leading spaces is still the start');
+});
 
 test('rendered Markdown only reaches the page through the sanitizer', () => {
   assertNoMatch(/innerHTML\s*=\s*marked\.parse/, html, 'marked output must not go straight into innerHTML');
