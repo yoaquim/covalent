@@ -4,7 +4,7 @@
 )]
 
 use std::collections::HashMap;
-// test-first-ok: Path serves links_stay_local, covered by the localfile tests in mod tests
+// test-first-ok: Path serves follow_links, covered by the localfile tests in mod tests
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Mutex;
@@ -44,7 +44,8 @@ fn absolutize(p: PathBuf) -> PathBuf {
     if p.is_absolute() {
         plain_path(p)
     } else {
-        std::path::absolute(&p).unwrap_or(p)
+        // test-first-ok: the relative branch can only yield \\?\ on Windows; plain_path is tested
+        plain_path(std::path::absolute(&p).unwrap_or(p))
     }
 }
 
@@ -96,6 +97,12 @@ fn create_window(app: &AppHandle, file_path: Option<&str>, fragment: Option<&str
 #[tauri::command]
 fn read_file(path: String) -> Result<String, String> {
     remember_share(&path);
+    // test-first-ok: covered by the share tests in mod tests
+    // Reading the document connects to any share its folder links lead to anyway.
+    follow_links(Path::new(&path), &mut |t| {
+        t.to_str().inspect(|t| remember_share(t));
+        true
+    });
     std::fs::read_to_string(&path).map_err(|e| format!("Failed to read {}: {}", path, e))
 }
 
@@ -143,35 +150,58 @@ fn is_local_file_allowed(path: &str, opened_shares: &[String]) -> bool {
     drive || posix || share_root(path).is_some_and(|s| opened_shares.contains(&s))
 }
 
-/// Whether every symbolic link along `path` leads somewhere `is_local_file_allowed`
-/// accepts. Each link is read without being followed, so a path that looks local
-/// can't reach a share through one.
-fn links_stay_local(path: &Path, opened_shares: &[String], links_left: &mut u32) -> bool {
-    let mut so_far = PathBuf::new();
-    for part in path.components() {
-        so_far.push(part);
-        let Ok(meta) = std::fs::symlink_metadata(&so_far) else {
-            // Nothing further exists to lead anywhere; the read will fail.
-            return true;
+// test-first-ok: covered by the link, share and volume tests in mod tests
+/// Walks the symbolic links along `path` the way the system would, reading each
+/// one without following it, and passes every link's absolute target to
+/// `on_target` before going on from there. False as soon as `on_target` refuses
+/// a target, a link can't be read, a folder can't be examined, or there are more
+/// than 40 links. A path whose rest doesn't exist passes: the read will fail.
+fn follow_links(path: &Path, on_target: &mut dyn FnMut(&Path) -> bool) -> bool {
+    use std::path::Component;
+    let mut links_left = 40u32;
+    let mut todo: Vec<PathBuf> = path.components().rev().map(|c| PathBuf::from(c.as_os_str())).collect();
+    let mut resolved = PathBuf::new();
+    while let Some(part) = todo.pop() {
+        match part.components().next() {
+            Some(Component::Prefix(_) | Component::RootDir) => {
+                resolved.push(&part);
+                continue;
+            }
+            Some(Component::CurDir) | None => continue,
+            // `resolved` holds no links, so its parent is the real one.
+            Some(Component::ParentDir) => {
+                resolved.pop();
+                continue;
+            }
+            Some(Component::Normal(_)) => {}
+        }
+        let next = resolved.join(&part);
+        let meta = match std::fs::symlink_metadata(&next) {
+            Ok(meta) => meta,
+            Err(e) => return e.kind() == std::io::ErrorKind::NotFound,
         };
         if !meta.file_type().is_symlink() {
+            resolved = next;
             continue;
         }
-        if *links_left == 0 {
+        if links_left == 0 {
             return false;
         }
-        *links_left -= 1;
-        let Ok(target) = std::fs::read_link(&so_far) else { return false };
-        let target = plain_path(match so_far.parent() {
-            Some(dir) => dir.join(target),
-            None => target,
-        });
-        let allowed = target.to_str().is_some_and(|t| is_local_file_allowed(t, opened_shares));
-        if !allowed || !links_stay_local(&target, opened_shares, links_left) {
+        links_left -= 1;
+        let Ok(link) = std::fs::read_link(&next) else { return false };
+        let target = plain_path(resolved.join(link));
+        if !on_target(&target) {
             return false;
         }
+        todo.extend(target.components().rev().map(|c| PathBuf::from(c.as_os_str())));
+        resolved = PathBuf::new();
     }
     true
+}
+
+/// A disk mounted in a folder: the folder is a link to `\\?\Volume{guid}\`.
+fn is_volume_target(target: &Path) -> bool {
+    target.to_str().is_some_and(|t| t.starts_with(r"\\?\Volume{"))
 }
 
 /// Serves an image for `localfile://localhost/<percent-encoded path>`.
@@ -181,7 +211,10 @@ fn local_file_response(uri_path: &str, opened_shares: &[String]) -> tauri::http:
     let raw = uri_path.strip_prefix('/').unwrap_or(uri_path);
     let path = percent_encoding::percent_decode_str(raw).decode_utf8_lossy().into_owned();
     let empty = |status: StatusCode| Response::builder().status(status).body(Vec::new()).unwrap();
-    if !is_local_file_allowed(&path, opened_shares) || !links_stay_local(Path::new(&path), opened_shares, &mut 40) {
+    // test-first-ok: covered by the localfile link tests in mod tests
+    // A link may lead to a local volume mounted in a folder; a document can't name one.
+    let target_ok = |t: &Path| is_volume_target(t) || t.to_str().is_some_and(|t| is_local_file_allowed(t, opened_shares));
+    if !is_local_file_allowed(&path, opened_shares) || !follow_links(Path::new(&path), &mut |t| target_ok(t)) {
         return empty(StatusCode::FORBIDDEN);
     }
     // Only a regular file: a device such as /dev/zero never ends.
@@ -478,6 +511,72 @@ mod tests {
             assert_eq!(ok.body().as_slice(), png, "{name}");
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // Each link counts once, however deeply relative links nest.
+    #[cfg(unix)]
+    #[test]
+    fn nested_local_links_are_served() {
+        use std::os::unix::fs::symlink;
+        let dir = std::env::temp_dir().join("covalent_test_nested_links");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("real")).unwrap();
+        let png: &[u8] = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR";
+        std::fs::write(dir.join("real/pixel.png"), png).unwrap();
+        symlink("real/pixel.png", dir.join("file1")).unwrap();
+        symlink("real", dir.join("dir1")).unwrap();
+        for n in 2..=8 {
+            symlink(format!("file{}", n - 1), dir.join(format!("file{n}"))).unwrap();
+            symlink(format!("dir{}", n - 1), dir.join(format!("dir{n}"))).unwrap();
+        }
+        // test-first-ok: Rust tests live inline in main.rs
+        // Links under a linked folder: each relative target sits behind the earlier links.
+        symlink(".", dir.join("real/here")).unwrap();
+        for name in ["file8", "dir8/pixel.png", "dir1/here/here/here/here/here/here/pixel.png"] {
+            assert_eq!(local_file_response(&localfile_uri(&dir.join(name)), &[]).status(), 200, "{name}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // The document's own read already connects to the share a folder link leads
+    // to, so its pictures there are allowed too.
+    #[cfg(unix)]
+    #[test]
+    fn opening_a_document_through_a_folder_link_records_its_share() {
+        let dir = std::env::temp_dir().join("covalent_test_linked_share");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::os::unix::fs::symlink("//Covalent-Linked-Host/Work", dir.join("work")).unwrap();
+        let _ = read_file(dir.join("work/a.md").to_str().unwrap().to_string());
+        let shares = OPENED_SHARES.lock().unwrap().clone();
+        assert!(shares.iter().any(|s| s == r"covalent-linked-host\work"), "{shares:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // Only a missing path ends the walk early; any other error refuses it.
+    #[cfg(unix)]
+    #[test]
+    fn link_walk_refuses_on_access_errors() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join("covalent_test_locked");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("locked/inner")).unwrap();
+        std::fs::set_permissions(dir.join("locked"), std::fs::Permissions::from_mode(0o000)).unwrap();
+        let walked = follow_links(&dir.join("locked/inner/pic.png"), &mut |_| true);
+        std::fs::set_permissions(dir.join("locked"), std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(!walked, "an unreadable folder must not approve the path");
+        assert!(follow_links(&dir.join("missing/pic.png"), &mut |_| true), "a missing path ends the walk");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // A disk mounted in a folder is a link to \\?\Volume{guid}\, a local volume.
+    #[test]
+    fn volume_mount_targets_are_local() {
+        assert!(is_volume_target(Path::new(r"\\?\Volume{1b3f2c4d-0000-0000-0000-100000000000}\")));
+        assert!(is_volume_target(Path::new(r"\\?\Volume{1b3f}\pics\a.png")));
+        for other in [r"\\?\UNC\evil.example\s\a.png", r"\\evil.example\Volume{x}\a.png", r"\\?\GLOBALROOT\Device\x", "/Volume{x}/a.png"] {
+            assert!(!is_volume_target(Path::new(other)), "{other}");
+        }
     }
 
     // test-first-ok: Rust tests live inline in main.rs
