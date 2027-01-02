@@ -4,7 +4,8 @@
 )]
 
 use std::collections::HashMap;
-use std::path::PathBuf;
+// test-first-ok: Path serves links_stay_local, covered by the localfile tests in mod tests
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Mutex;
 use tauri::{AppHandle, Emitter, Manager, State, WebviewUrl, WebviewWindowBuilder, WindowEvent};
@@ -41,10 +42,26 @@ fn js_string_literal(s: &str) -> String {
 /// Make a CLI argument absolute so relative links resolve beside the document.
 fn absolutize(p: PathBuf) -> PathBuf {
     if p.is_absolute() {
-        p
+        plain_path(p)
     } else {
         std::path::absolute(&p).unwrap_or(p)
     }
+}
+
+/// `\\?\C:\x` as `C:\x` and `\\?\UNC\server\share\x` as `\\server\share\x`, the forms
+/// the page and the share checks understand. Any other path is kept as it is.
+fn plain_path(p: PathBuf) -> PathBuf {
+    let Some(s) = p.to_str() else { return p };
+    let Some(rest) = s.strip_prefix(r"\\?\") else { return p };
+    // test-first-ok: covered by extended_length_paths_become_plain in mod tests
+    if rest.get(..4).is_some_and(|head| head.eq_ignore_ascii_case(r"UNC\")) {
+        return PathBuf::from(format!(r"\\{}", &rest[4..]));
+    }
+    let b = rest.as_bytes();
+    if b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && b[2] == b'\\' {
+        return PathBuf::from(rest);
+    }
+    p
 }
 
 fn create_window(app: &AppHandle, file_path: Option<&str>, fragment: Option<&str>) -> Result<(), String> {
@@ -126,6 +143,37 @@ fn is_local_file_allowed(path: &str, opened_shares: &[String]) -> bool {
     drive || posix || share_root(path).is_some_and(|s| opened_shares.contains(&s))
 }
 
+/// Whether every symbolic link along `path` leads somewhere `is_local_file_allowed`
+/// accepts. Each link is read without being followed, so a path that looks local
+/// can't reach a share through one.
+fn links_stay_local(path: &Path, opened_shares: &[String], links_left: &mut u32) -> bool {
+    let mut so_far = PathBuf::new();
+    for part in path.components() {
+        so_far.push(part);
+        let Ok(meta) = std::fs::symlink_metadata(&so_far) else {
+            // Nothing further exists to lead anywhere; the read will fail.
+            return true;
+        };
+        if !meta.file_type().is_symlink() {
+            continue;
+        }
+        if *links_left == 0 {
+            return false;
+        }
+        *links_left -= 1;
+        let Ok(target) = std::fs::read_link(&so_far) else { return false };
+        let target = plain_path(match so_far.parent() {
+            Some(dir) => dir.join(target),
+            None => target,
+        });
+        let allowed = target.to_str().is_some_and(|t| is_local_file_allowed(t, opened_shares));
+        if !allowed || !links_stay_local(&target, opened_shares, links_left) {
+            return false;
+        }
+    }
+    true
+}
+
 /// Serves an image for `localfile://localhost/<percent-encoded path>`.
 fn local_file_response(uri_path: &str, opened_shares: &[String]) -> tauri::http::Response<Vec<u8>> {
     use tauri::http::{header::CONTENT_TYPE, Response, StatusCode};
@@ -133,10 +181,14 @@ fn local_file_response(uri_path: &str, opened_shares: &[String]) -> tauri::http:
     let raw = uri_path.strip_prefix('/').unwrap_or(uri_path);
     let path = percent_encoding::percent_decode_str(raw).decode_utf8_lossy().into_owned();
     let empty = |status: StatusCode| Response::builder().status(status).body(Vec::new()).unwrap();
-    if !is_local_file_allowed(&path, opened_shares) {
+    if !is_local_file_allowed(&path, opened_shares) || !links_stay_local(Path::new(&path), opened_shares, &mut 40) {
         return empty(StatusCode::FORBIDDEN);
     }
-    match std::fs::read(&path) {
+    // Only a regular file: a device such as /dev/zero never ends.
+    let read = std::fs::metadata(&path).and_then(|m| {
+        if m.is_file() { std::fs::read(&path) } else { Err(std::io::ErrorKind::InvalidInput.into()) }
+    });
+    match read {
         Ok(bytes) => {
             let mime = MimeType::parse_with_fallback(&bytes, &path, MimeType::OctetStream);
             // Only images are served as themselves; anything else is inert bytes.
@@ -385,6 +437,59 @@ mod tests {
         assert_eq!(local_file_response(&encoded, &[]).headers()["content-type"], "application/octet-stream", "only images are served as themselves");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn localfile_uri(path: &std::path::Path) -> String {
+        format!("/{}", percent_encoding::utf8_percent_encode(path.to_str().unwrap(), percent_encoding::NON_ALPHANUMERIC))
+    }
+
+    // A device has no end: reading /dev/zero would fill the memory.
+    #[cfg(unix)]
+    #[test]
+    fn localfile_refuses_devices() {
+        assert_eq!(local_file_response(&localfile_uri(std::path::Path::new("/dev/zero")), &[]).status(), 403);
+    }
+
+    // A local-looking path must not lead to a share through a symbolic link.
+    #[cfg(unix)]
+    #[test]
+    fn localfile_refuses_links_to_shares() {
+        use std::os::unix::fs::symlink;
+        let dir = std::env::temp_dir().join("covalent_test_links");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("real")).unwrap();
+        let png: &[u8] = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR";
+        std::fs::write(dir.join("real/pixel.png"), png).unwrap();
+
+        symlink("//evil.example/s/a.png", dir.join("to-share.png")).unwrap();
+        symlink("to-share.png", dir.join("chain.png")).unwrap();
+        symlink("//evil.example/s", dir.join("share-dir")).unwrap();
+        symlink("real/pixel.png", dir.join("local.png")).unwrap();
+        symlink(dir.join("real"), dir.join("local-dir")).unwrap();
+        symlink("loop-b", dir.join("loop-a")).unwrap();
+        symlink("loop-a", dir.join("loop-b")).unwrap();
+
+        for name in ["to-share.png", "chain.png", "share-dir/a.png", "loop-a"] {
+            assert_eq!(local_file_response(&localfile_uri(&dir.join(name)), &[]).status(), 403, "{name}");
+        }
+        for name in ["local.png", "local-dir/pixel.png"] {
+            let ok = local_file_response(&localfile_uri(&dir.join(name)), &[]);
+            assert_eq!(ok.status(), 200, "{name}");
+            assert_eq!(ok.body().as_slice(), png, "{name}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // test-first-ok: Rust tests live inline in main.rs
+    #[test]
+    fn extended_length_paths_become_plain() {
+        assert_eq!(plain_path(PathBuf::from(r"\\?\abcé\a.md")), PathBuf::from(r"\\?\abcé\a.md"), "a non-ASCII start must not panic");
+        assert_eq!(plain_path(PathBuf::from(r"\\?\C:\docs\a.md")), PathBuf::from(r"C:\docs\a.md"));
+        assert_eq!(plain_path(PathBuf::from(r"\\?\UNC\server\share\a.md")), PathBuf::from(r"\\server\share\a.md"));
+        assert_eq!(plain_path(PathBuf::from(r"\\?\unc\server\share\a.md")), PathBuf::from(r"\\server\share\a.md"));
+        for kept in [r"C:\docs\a.md", "/Users/me/a.md", r"\\.\C:\a.md", r"\\?\Volume{x}\a.md"] {
+            assert_eq!(plain_path(PathBuf::from(kept)), PathBuf::from(kept), "{kept}");
+        }
     }
 
     #[test]
