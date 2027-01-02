@@ -78,7 +78,74 @@ fn create_window(app: &AppHandle, file_path: Option<&str>, fragment: Option<&str
 
 #[tauri::command]
 fn read_file(path: String) -> Result<String, String> {
+    remember_share(&path);
     std::fs::read_to_string(&path).map_err(|e| format!("Failed to read {}: {}", path, e))
+}
+
+// --- Local images ---
+// Opening a path on a network share makes Windows connect to that server and
+// send the user's login token. Tauri's asset protocol resolves a path on disk
+// before checking its scope, so images load through this protocol instead,
+// which refuses such paths before touching the disk.
+// test-first-ok: covered by the localfile and share tests in mod tests
+
+const LOCAL_FILE_SCHEME: &str = "localfile";
+
+/// Shares the user opened a document from; images there are allowed.
+static OPENED_SHARES: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+/// `server\share` (lowercase) for a UNC path; None for anything else,
+/// including device paths (`\\?\`, `\\.\`).
+fn share_root(path: &str) -> Option<String> {
+    let b = path.as_bytes();
+    let sep = |c: u8| c == b'\\' || c == b'/';
+    if b.len() < 3 || !sep(b[0]) || !sep(b[1]) || sep(b[2]) || b[2] == b'?' || b[2] == b'.' {
+        return None;
+    }
+    let mut parts = path[2..].split(['\\', '/']).filter(|s| !s.is_empty());
+    let (server, share) = (parts.next()?, parts.next()?);
+    Some(format!("{server}\\{share}").to_lowercase())
+}
+
+fn remember_share(path: &str) {
+    if let Some(share) = share_root(path) {
+        let mut shares = OPENED_SHARES.lock().unwrap();
+        if !shares.contains(&share) {
+            shares.push(share);
+        }
+    }
+}
+
+/// A plainly local absolute path (a drive path, or a POSIX path), or a path on
+/// a share the user opened a document from. Everything else is refused.
+fn is_local_file_allowed(path: &str, opened_shares: &[String]) -> bool {
+    let b = path.as_bytes();
+    let sep = |c: u8| c == b'\\' || c == b'/';
+    let drive = b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && sep(b[2]);
+    let posix = b.len() >= 2 && b[0] == b'/' && !sep(b[1]) && b[1] != b'?';
+    drive || posix || share_root(path).is_some_and(|s| opened_shares.contains(&s))
+}
+
+/// Serves an image for `localfile://localhost/<percent-encoded path>`.
+fn local_file_response(uri_path: &str, opened_shares: &[String]) -> tauri::http::Response<Vec<u8>> {
+    use tauri::http::{header::CONTENT_TYPE, Response, StatusCode};
+    use tauri::utils::mime_type::MimeType;
+    let raw = uri_path.strip_prefix('/').unwrap_or(uri_path);
+    let path = percent_encoding::percent_decode_str(raw).decode_utf8_lossy().into_owned();
+    let empty = |status: StatusCode| Response::builder().status(status).body(Vec::new()).unwrap();
+    if !is_local_file_allowed(&path, opened_shares) {
+        return empty(StatusCode::FORBIDDEN);
+    }
+    match std::fs::read(&path) {
+        Ok(bytes) => {
+            let mime = MimeType::parse_with_fallback(&bytes, &path, MimeType::OctetStream);
+            // Only images are served as themselves; anything else is inert bytes.
+            let mime = if mime.starts_with("image/") { mime } else { MimeType::OctetStream.to_string() };
+            Response::builder().header(CONTENT_TYPE, mime).body(bytes).unwrap()
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => empty(StatusCode::NOT_FOUND),
+        Err(_) => empty(StatusCode::FORBIDDEN),
+    }
 }
 
 #[tauri::command]
@@ -236,6 +303,90 @@ mod tests {
         assert!(!is_dev_url(false, Some(&dev), &url("http://127.0.0.1:1430/")));
     }
 
+    // test-first-ok: Rust tests live inline in main.rs
+    #[test]
+    fn share_root_names_server_and_share() {
+        assert_eq!(share_root(r"\\Server\Share\docs\a.md").as_deref(), Some(r"server\share"));
+        assert_eq!(share_root("//server/share/a.png").as_deref(), Some(r"server\share"));
+        assert_eq!(share_root(r"\/server\share").as_deref(), Some(r"server\share"));
+        assert_eq!(share_root(r"C:\docs\a.md"), None);
+        assert_eq!(share_root("/Users/me/a.md"), None);
+        assert_eq!(share_root(r"\\?\UNC\server\share\a.png"), None);
+        assert_eq!(share_root(r"\\.\C:\a.png"), None);
+        assert_eq!(share_root(r"\\server"), None);
+    }
+
+    #[test]
+    fn local_files_are_allowed() {
+        for path in [r"C:\docs\a.png", "C:/docs/a.png", "/Users/me/a.png", r"D:\x y\a.png"] {
+            assert!(is_local_file_allowed(path, &[]), "{path} must be allowed");
+        }
+    }
+
+    #[test]
+    fn network_and_device_paths_are_refused() {
+        for path in [
+            r"\\evil.example\s\a.png",
+            "//evil.example/s/a.png",
+            r"\/evil.example\s\a.png",
+            r"/\evil.example\s\a.png",
+            r"\\?\UNC\evil.example\s\a.png",
+            r"\\?\C:\a.png",
+            r"\\.\C:\a.png",
+            r"\??\UNC\evil.example\s\a.png",
+            r"\docs\a.png",
+            "docs/a.png",
+            "",
+        ] {
+            assert!(!is_local_file_allowed(path, &[]), "{path} must be refused");
+        }
+    }
+
+    #[test]
+    fn the_share_of_an_opened_document_is_allowed() {
+        let opened = vec![r"corp\docs".to_string()];
+        assert!(is_local_file_allowed(r"\\corp\docs\img\a.png", &opened));
+        assert!(is_local_file_allowed(r"\\CORP\Docs\img\a.png", &opened));
+        assert!(!is_local_file_allowed(r"\\evil.example\s\a.png", &opened));
+        assert!(!is_local_file_allowed(r"\\corp\other\a.png", &opened));
+    }
+
+    // test-first-ok: Rust tests live inline in main.rs
+    #[test]
+    fn opening_a_document_on_a_share_records_its_share() {
+        remember_share(r"\\Covalent-Test-Host\Share\docs\a.md");
+        remember_share(r"C:\docs\a.md");
+        let shares = OPENED_SHARES.lock().unwrap().clone();
+        assert!(shares.iter().any(|s| s == r"covalent-test-host\share"), "{shares:?}");
+        assert!(!shares.iter().any(|s| s.starts_with("c:")), "{shares:?}");
+    }
+
+    #[test]
+    fn localfile_serves_local_images_and_refuses_shares() {
+        let dir = std::env::temp_dir().join("covalent_test_localfile");
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("pixel.png");
+        let png: &[u8] = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR";
+        std::fs::write(&path, png).unwrap();
+        let encoded = format!("/{}", percent_encoding::utf8_percent_encode(path.to_str().unwrap(), percent_encoding::NON_ALPHANUMERIC));
+
+        let ok = local_file_response(&encoded, &[]);
+        assert_eq!(ok.status(), 200);
+        assert_eq!(ok.headers()["content-type"], "image/png");
+        assert_eq!(ok.body().as_slice(), png);
+
+        assert_eq!(local_file_response("/%5C%5Cevil.example%5Cs%5Ca.png", &[]).status(), 403);
+        assert_eq!(local_file_response("/%2F%2Fevil.example%2Fs%2Fa.png", &[]).status(), 403);
+        assert_eq!(local_file_response("/%2Fnonexistent%2Fcovalent%2Fa.png", &[]).status(), 404);
+
+        let text = dir.join("page.html");
+        std::fs::write(&text, b"<script>alert(1)</script>").unwrap();
+        let encoded = format!("/{}", percent_encoding::utf8_percent_encode(text.to_str().unwrap(), percent_encoding::NON_ALPHANUMERIC));
+        assert_eq!(local_file_response(&encoded, &[]).headers()["content-type"], "application/octet-stream", "only images are served as themselves");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn read_file_returns_error_for_missing() {
         let result = read_file("/nonexistent/path/file.md".to_string());
@@ -318,6 +469,14 @@ fn is_dev_url(dev: bool, dev_url: Option<&tauri::Url>, url: &tauri::Url) -> bool
 fn main() {
     let mut builder = tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
+        // test-first-ok: registration checked by the JS wiring test
+        .register_asynchronous_uri_scheme_protocol(LOCAL_FILE_SCHEME, |_ctx, request, responder| {
+            let uri_path = request.uri().path().to_string();
+            tauri::async_runtime::spawn_blocking(move || {
+                let shares = OPENED_SHARES.lock().unwrap().clone();
+                responder.respond(local_file_response(&uri_path, &shares));
+            });
+        })
         .plugin(
             tauri::plugin::Builder::<tauri::Wry>::new("navigation-guard")
                 .on_navigation(|webview, url| {

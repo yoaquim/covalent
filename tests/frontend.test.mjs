@@ -383,15 +383,25 @@ test('rewriteRelativeAssets called from renderMarkdown', () => {
   assert(html.includes('rewriteRelativeAssets(dirname(currentFilePath))'));
 });
 
-test('convertFileSrc used to build asset URL', () => {
-  assert(html.includes('convertFileSrc'));
+test('local images load through the app\'s own localfile protocol', () => {
+  assertMatch(/convertFileSrc\(abs, 'localfile'\)/, html);
+  assert(!/convertFileSrc\([^,)]*\)/.test(html), 'no image may use Tauri\'s built-in asset protocol');
 });
 
-test('assetProtocol enabled in tauri.conf.json', () => {
-  const conf = readFileSync(new URL('../src-tauri/tauri.conf.json', import.meta.url), 'utf-8');
-  const parsed = JSON.parse(conf);
-  assert(parsed.app.security.assetProtocol.enable === true);
-  assert(Array.isArray(parsed.app.security.assetProtocol.scope));
+// Tauri's asset protocol resolves the path on disk before checking its scope,
+// which on Windows already connects to a network share.
+test('Tauri\'s built-in asset protocol is off, in config and in Cargo features', () => {
+  const conf = JSON.parse(readFileSync(new URL('../src-tauri/tauri.conf.json', import.meta.url), 'utf-8'));
+  assert(!conf.app.security.assetProtocol || conf.app.security.assetProtocol.enable !== true, 'assetProtocol still enabled');
+  const toml = readFileSync(new URL('../src-tauri/Cargo.toml', import.meta.url), 'utf-8');
+  assertNoMatch(/protocol-asset/, toml, 'protocol-asset feature still on');
+});
+
+test('the localfile protocol is registered in Rust', () => {
+  const rs = readFileSync(new URL('../src-tauri/src/main.rs', import.meta.url), 'utf-8');
+  assertMatch(/const LOCAL_FILE_SCHEME: &str = "localfile";/, rs);
+  assertMatch(/\.register_asynchronous_uri_scheme_protocol\(LOCAL_FILE_SCHEME,/, rs);
+  assertMatch(/fn read_file\(path: String\) -> Result<String, String> \{\n\s+remember_share\(&path\);/, rs);
 });
 
 // --- Vendored assets (no runtime CDN dependence) ---
@@ -862,6 +872,9 @@ const HOSTILE = [
   ['encoded asset host', '<img src="http://asset%2Elocalhost/%5C%5Cevil.example%5Cs%5Ca.png">', /asset/i],
   ['full-width dot in asset host', '<img src="http://asset\uFF0Elocalhost/%5C%5Cevil.example%5Cs%5Ca.png">', /asset/i],
   ['asset scheme', '<img src="asset://localhost/%2FUsers%2Fme%2Fa.png">', /asset/i],
+  ['localfile address in an image', '<img src="http://localfile.localhost/%5C%5Cevil.example%5Cs%5Ca.png">', /localfile/i],
+  ['localfile address in css', '<div style="background:url(http://localfile.localhost/C%3A%5Cx.png)">x</div>', /localfile/i],
+  ['encoded localfile host', '<img srcset="http://localfile%2Elocalhost/C%3A%5Cx.png 2x">', /localfile/i],
 ];
 for (const [name, md, bad] of HOSTILE) {
   test(`hostile Markdown is neutralized: ${name}`, () => {

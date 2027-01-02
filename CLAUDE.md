@@ -45,6 +45,7 @@ When adding features, write tests first when feasible. When fixing bugs, add a r
 ## Key Architecture Details
 
 - **Tauri commands** (Rust → JS): `read_file`, `get_opened_files`, `open_new_window`, `set_default_md_viewer`, `watch_file`
+- **Local images** load through the app's own `localfile` protocol (`local_file_response`), never Tauri's asset protocol (off in config and Cargo features). It refuses network-share and device paths before touching the disk, because on Windows opening one sends the user's login token to that server. A share is allowed only once `read_file` opened a document from it. The sanitizer drops `localfile`/`asset` addresses written in the file itself.
 - **File watching** uses `notify` crate; emits `file-changed` event for live reload
 - **macOS-specific:** `core-foundation` FFI for `LSSetDefaultRoleHandlerForContentType` (set default viewer), title bar overlay style
 - **Multi-window:** Each window gets a unique label via `WINDOW_COUNTER`; initial file passed via `initialization_script`

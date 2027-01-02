@@ -823,7 +823,8 @@
       const imgs = content.querySelectorAll('img[src]');
       for (const img of imgs) {
         const abs = resolveAssetPath(img.getAttribute('src'), baseDir);
-        if (abs) img.src = window.__TAURI__.core.convertFileSrc(abs);
+        // The app's own protocol: it refuses network-share paths before touching the disk.
+        if (abs) img.src = window.__TAURI__.core.convertFileSrc(abs, 'localfile');
       }
     }
 
@@ -831,13 +832,13 @@
     // A Markdown file can carry raw HTML. The window can reach the Tauri API
     // (file reads included), so nothing that could run script may enter the page.
     function createSanitizer(purify) {
-      // The app's own file-loading address reaches disk (on Windows, a network
-      // share) before any path check; a document never needs to write it itself.
+      // The app's file-loading addresses (its own localfile protocol, and
+      // Tauri's asset protocol) are for the viewer to write, never a document.
       const namesAssetHost = (value) => {
         let v = value;
         try { v = decodeURIComponent(value); } catch (_) { /* keep it as written */ }
         v = v.normalize('NFKC').replace(/[\u3002\uff0e\uff61]/g, '.').toLowerCase();
-        return /asset\.localhost|\basset:/.test(v) || /asset%2elocalhost/i.test(value);
+        return /(asset|localfile)\.localhost|\b(asset|localfile):/.test(v) || /(asset|localfile)%2elocalhost/i.test(value);
       };
       purify.addHook('uponSanitizeAttribute', (node, data) => {
         const name = data.attrName;
