@@ -814,6 +814,8 @@ const HOSTILE = [
   ['label pressing an app button', '<label for="modal-set">Read</label>', /for=/i],
   ['svg image with a script url', '<svg><image xlink:href="javascript:alert(1)"/></svg>', /javascript:/i],
   ['text that drags the window', '<div data-tauri-drag-region>text</div>', /drag-region/i],
+  ['css that drags the window', '<div style="-webkit-app-region:drag">text</div>', /app-region/i],
+  ['escaped css that drags the window', '<div style="-webkit-app-regi\\6f n:drag">text</div>', /app-regi/i],
 ];
 for (const [name, md, bad] of HOSTILE) {
   test(`hostile Markdown is neutralized: ${name}`, () => {
@@ -1045,6 +1047,16 @@ test('diagram tooltips show as text, not HTML', () => {
 
 test('tooltips are made plain right after Mermaid draws', () => {
   assertMatch(/await mermaid\.run\(\{ querySelector: '\.mermaid', suppressErrors: true \}\);\n\s+plainTooltips\(content\);/, html);
+});
+
+test("a document's drag-bar class does not get the app's drag region", () => {
+  assertMatch(/\n    body > \.drag-bar \{[^}]*-webkit-app-region: drag;/, html);
+  assertNoMatch(/\n    \.drag-bar \{/, html, 'unscoped .drag-bar rule would apply to document content');
+});
+
+test('inline styles without app-region keep working', () => {
+  const out = sanitize('<span style="height:0.6833em;vertical-align:-0.05em;color:red">x</span>');
+  assertMatch(/style="height:0.6833em;vertical-align:-0.05em;color:red"/, out, out);
 });
 
 test('inline SVG keeps in-document xlink:href references', () => {

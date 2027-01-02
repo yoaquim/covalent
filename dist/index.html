@@ -31,7 +31,7 @@
     }
 
     /* Drag region */
-    .drag-bar {
+    body > .drag-bar {
       position: fixed;
       top: 0;
       left: 0;
@@ -839,6 +839,11 @@
         // SVG links could navigate away; in-document references (a gradient
         // reusing another's stops) and pictures can't leave the page.
         if (name === 'xlink:href' && tag !== 'image' && !data.attrValue.startsWith('#')) {
+          data.keepAttr = false;
+        }
+        // CSS can make text drag the window on Windows; a CSS escape could hide
+        // the property name, and KaTeX and ordinary styles never need one.
+        if (name === 'style' && /app-region|\\/i.test(data.attrValue)) {
           data.keepAttr = false;
         }
         // DOMPurify drops any attribute containing "-->", "]>" or a closing tag;
