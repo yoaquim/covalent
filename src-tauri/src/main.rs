@@ -145,10 +145,13 @@ fn remember_share(path: &str) {
 fn is_local_file_allowed(path: &str, opened_shares: &[String]) -> bool {
     let b = path.as_bytes();
     let sep = |c: u8| c == b'\\' || c == b'/';
-    let drive = b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && sep(b[2]);
-    // test-first-ok: covered by local_files_are_allowed in mod tests
+    // test-first-ok: covered by network_and_device_paths_are_refused in mod tests
+    // A Windows file name has no colon: a second one names an NTFS stream
+    // ("x::$INDEX_ALLOCATION" is the folder x), which the link walk would read
+    // as a drive. macOS paths may contain colons.
+    let drive = b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && sep(b[2]) && !b[2..].contains(&b':');
     let posix = path == "/" || (b.len() >= 2 && b[0] == b'/' && !sep(b[1]) && b[1] != b'?');
-    drive || posix || share_root(path).is_some_and(|s| opened_shares.contains(&s))
+    drive || posix || (!b.contains(&b':') && share_root(path).is_some_and(|s| opened_shares.contains(&s)))
 }
 
 // test-first-ok: covered by the link, share and volume tests in mod tests
@@ -248,7 +251,9 @@ fn local_file_response(uri_path: &str, opened_shares: &[String]) -> tauri::http:
         Ok(bytes) => {
             let mime = MimeType::parse_with_fallback(&bytes, &path, MimeType::OctetStream);
             // Only images are served as themselves; anything else is inert bytes.
-            let mime = if mime.starts_with("image/") { mime } else { MimeType::OctetStream.to_string() };
+            // test-first-ok: covered by localfile_serves_local_images_and_refuses_shares
+            // WebKit also draws a PDF in an <img>, and picks its decoder by this type.
+            let mime = if mime.starts_with("image/") || mime == "application/pdf" { mime } else { MimeType::OctetStream.to_string() };
             Response::builder().header(CONTENT_TYPE, mime).body(bytes).unwrap()
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => empty(StatusCode::NOT_FOUND),
@@ -469,6 +474,12 @@ mod tests {
             r"\\?\C:\a.png",
             r"\\.\C:\a.png",
             r"\??\UNC\evil.example\s\a.png",
+            // test-first-ok: Rust tests live inline in main.rs
+            // An NTFS stream name: "x::$INDEX_ALLOCATION" is the folder x, and
+            // alone it parses as a drive, hiding a link at x from the walk.
+            r"C:\docs\x::$INDEX_ALLOCATION\a.png",
+            r"C:\docs\a.png:hidden",
+            r"\\corp\docs\x::$INDEX_ALLOCATION\a.png",
             r"\docs\a.png",
             "docs/a.png",
             "",
@@ -518,6 +529,12 @@ mod tests {
         std::fs::write(&text, b"<script>alert(1)</script>").unwrap();
         let encoded = format!("/{}", percent_encoding::utf8_percent_encode(text.to_str().unwrap(), percent_encoding::NON_ALPHANUMERIC));
         assert_eq!(local_file_response(&encoded, &[]).headers()["content-type"], "application/octet-stream", "only images are served as themselves");
+
+        // test-first-ok: Rust tests live inline in main.rs
+        // WebKit draws a PDF in an <img>, choosing its decoder by this type.
+        let pdf = dir.join("plot.pdf");
+        std::fs::write(&pdf, b"%PDF-1.7\n%\xe2\xe3\xcf\xd3\n").unwrap();
+        assert_eq!(local_file_response(&localfile_uri(&pdf), &[]).headers()["content-type"], "application/pdf");
 
         let _ = std::fs::remove_dir_all(&dir);
     }
