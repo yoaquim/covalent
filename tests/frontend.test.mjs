@@ -635,7 +635,7 @@ test('UNC share links are absolute, not joined onto the document folder (Codex P
 
 // Which shares are allowed is Rust's decision (checked_local_path refuses a share
 // no document was opened from, before touching the disk): a document opened
-// through a mapped drive or a folder link is on a share its path text doesn't show.
+// through a folder link is on a share its path text doesn't show.
 test('a link to a share is left to Rust, which refuses unopened shares', () => {
   const href = renderedHref(String.raw`[x](\\\\corp\\work\\next.md)`);
   const r = linkAction(href, String.raw`C:\work\a.md`);
@@ -935,6 +935,9 @@ test('text and web links mentioning "asset:" are kept', () => {
   assertMatch(/href="https:\/\/example\.com\/docs\/asset:42"/, out);
   const img = sanitize('<img src="https://cdn.example/asset:42.png">');
   assertMatch(/src="https:\/\/cdn\.example\/asset:42\.png"/, img, 'a web address with asset: in its path');
+  // Names and labels load nothing.
+  const named = sanitize('<h2 id="asset:42">h</h2><a name="asset:42"></a><p aria-label="Asset: logo" class="asset:x">p</p>');
+  for (const kept of [/id="asset:42"/, /name="asset:42"/, /aria-label="Asset: logo"/, /class="asset:x"/]) assertMatch(kept, named);
   // src holds one address, so only its start can name a scheme.
   for (const src of ['https://cdn.example/w_100,asset:42.png', 'Diagram%20(asset:%20logo).png']) {
     assertMatch(/src=/, sanitize(`<img src="${src}">`), `lost src ${src}`);

@@ -738,9 +738,9 @@
       }
       // Opening a path on a network share makes Windows connect to that server
       // and send the user's login token. Rust decides which shares are allowed
-      // (only ones a document was opened from, even through a mapped drive or a
-      // folder link) before touching the disk. Device paths (\\?\, \\.\) never
-      // name a plain share, so they're refused here.
+      // (only ones a document was opened from, directly or through a folder link;
+      // the share behind a mapped drive isn't known) before touching the disk.
+      // Device paths (\\?\, \\.\) never name a plain share, so they're refused here.
       if (/^[\\/]{2}/.test(out) && !/^[\\/]{2}[^\\/?.][^\\/]*[\\/]+[^\\/]+/.test(out)) return null;
       return out;
     }
@@ -853,8 +853,8 @@
       purify.addHook('uponSanitizeAttribute', (node, data) => {
         const name = data.attrName;
         const tag = node.nodeName;
-        // alt and title load nothing, and a click on a link goes through the link handler.
-        const loadsNothing = name === 'alt' || name === 'title' || (name === 'href' && tag.toLowerCase() === 'a');
+        // Text, names and labels load nothing, and a click on a link goes through the link handler.
+        const loadsNothing = /^(alt|title|id|name|class|aria-.+)$/.test(name) || (name === 'href' && tag.toLowerCase() === 'a');
         const oneAddress = /^(src|href|xlink:href|poster|action|formaction|data)$/.test(name);
         if (!loadsNothing && namesAssetHost(data.attrValue, oneAddress)) {
           data.keepAttr = false;
