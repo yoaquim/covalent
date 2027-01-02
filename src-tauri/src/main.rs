@@ -178,7 +178,13 @@ fn follow_links(path: &Path, on_target: &mut dyn FnMut(&Path) -> bool) -> bool {
         let next = resolved.join(&part);
         let meta = match std::fs::symlink_metadata(&next) {
             Ok(meta) => meta,
-            Err(e) => return e.kind() == std::io::ErrorKind::NotFound,
+            // test-first-ok: covered by localfile_refuses_links_to_shares in mod tests
+            // Missing ends the walk, unless a later ".." could step back out of it
+            // (Windows drops "missing\.." from the text and opens what follows).
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return !todo.iter().any(|p| p.as_os_str() == "..");
+            }
+            Err(_) => return false,
         };
         if !meta.file_type().is_symlink() {
             resolved = next;
@@ -189,7 +195,10 @@ fn follow_links(path: &Path, on_target: &mut dyn FnMut(&Path) -> bool) -> bool {
         }
         links_left -= 1;
         let Ok(link) = std::fs::read_link(&next) else { return false };
+        // test-first-ok: std::path::absolute only drops ".." on Windows, where CI doesn't test
+        // As the system will open it: Windows drops ".." from the text first.
         let target = plain_path(resolved.join(link));
+        let target = std::path::absolute(&target).unwrap_or(target);
         if !on_target(&target) {
             return false;
         }
@@ -214,6 +223,15 @@ fn local_file_response(uri_path: &str, opened_shares: &[String]) -> tauri::http:
     // test-first-ok: covered by the localfile link tests in mod tests
     // A link may lead to a local volume mounted in a folder; a document can't name one.
     let target_ok = |t: &Path| is_volume_target(t) || t.to_str().is_some_and(|t| is_local_file_allowed(t, opened_shares));
+    if !is_local_file_allowed(&path, opened_shares) {
+        return empty(StatusCode::FORBIDDEN);
+    }
+    // test-first-ok: std::path::absolute only drops ".." on Windows, where CI doesn't test
+    // Check, walk and read the path as the system will open it: Windows drops
+    // ".." from the text first (without touching the disk); macOS keeps it.
+    let Some(path) = std::path::absolute(&path).ok().and_then(|p| p.to_str().map(String::from)) else {
+        return empty(StatusCode::FORBIDDEN);
+    };
     if !is_local_file_allowed(&path, opened_shares) || !follow_links(Path::new(&path), &mut |t| target_ok(t)) {
         return empty(StatusCode::FORBIDDEN);
     }
@@ -502,7 +520,10 @@ mod tests {
         symlink("loop-b", dir.join("loop-a")).unwrap();
         symlink("loop-a", dir.join("loop-b")).unwrap();
 
-        for name in ["to-share.png", "chain.png", "share-dir/a.png", "loop-a"] {
+        // test-first-ok: Rust tests live inline in main.rs
+        // Windows drops "nope\.." from the text before opening, so the walk must
+        // not approve at the missing "nope" and leave the link behind it unchecked.
+        for name in ["to-share.png", "chain.png", "share-dir/a.png", "loop-a", "nope/../to-share.png", "nope/../../x/../to-share.png"] {
             assert_eq!(local_file_response(&localfile_uri(&dir.join(name)), &[]).status(), 403, "{name}");
         }
         for name in ["local.png", "local-dir/pixel.png"] {
