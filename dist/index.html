@@ -875,9 +875,18 @@
       document.title = fileName ? `${fileName} - Covalent` : 'Covalent';
 
       mermaid.initialize(isDark ? mermaidDarkConfig : mermaidLightConfig);
-      // suppressErrors: a malformed diagram shows Mermaid's inline error instead of rejecting the render
-      await mermaid.run({ querySelector: '.mermaid', suppressErrors: true });
-      plainTooltips(content);
+      await drawDiagrams(content);
+    }
+
+    // Tooltips are made plain after each diagram, before Mermaid binds them:
+    // a later diagram can wait forever on an image in a label.
+    function drawDiagrams(root) {
+      return mermaid.run({
+        querySelector: '.mermaid',
+        // A malformed diagram shows Mermaid's inline error instead of rejecting the render.
+        suppressErrors: true,
+        postRenderCallback: () => plainTooltips(root),
+      });
     }
 
     // Mermaid shows a node's title as HTML in a tooltip on <body>, outside the

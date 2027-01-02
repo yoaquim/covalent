@@ -8,15 +8,18 @@ const BLOCK_MATCH = /^\$\$([\s\S]+?)\$\$/;
 let passed = 0;
 let failed = 0;
 
+const pendingTests = [];
+
 function test(name, fn) {
+  const pass = () => { passed++; console.log(`  ✓ ${name}`); };
+  const fail = (e) => { failed++; console.log(`  ✗ ${name}`); console.log(`    ${e.message}`); };
   try {
-    fn();
-    passed++;
-    console.log(`  ✓ ${name}`);
+    const result = fn();
+    // Async tests are awaited before the summary, so a rejection still fails.
+    if (result && typeof result.then === 'function') pendingTests.push(result.then(pass, fail));
+    else pass();
   } catch (e) {
-    failed++;
-    console.log(`  ✗ ${name}`);
-    console.log(`    ${e.message}`);
+    fail(e);
   }
 }
 
@@ -750,7 +753,8 @@ test('a document with no directory yields inert relative links (Codex P2)', () =
 });
 
 test('a broken Mermaid diagram never rejects rendering or skips the file watcher (Codex P2)', () => {
-  assert(html.includes("mermaid.run({ querySelector: '.mermaid', suppressErrors: true })"));
+  const draw = html.match(/    function drawDiagrams\(root\) \{[\s\S]*?\n    \}\n/);
+  assert(draw && /mermaid\.run\(\{[\s\S]*suppressErrors: true,/.test(draw[0]), 'drawDiagrams must run Mermaid with suppressErrors');
   const fn = html.match(/async function openFileFromPath\(filePath\) \{[\s\S]*?\n    \}\n/);
   assert(fn, 'openFileFromPath not found');
   const body = fn[0];
@@ -1045,8 +1049,38 @@ test('diagram tooltips show as text, not HTML', () => {
   assert(doc.getElementById('p').getAttribute('title') === 'a<b', 'titles outside diagrams must not change');
 });
 
-test('tooltips are made plain right after Mermaid draws', () => {
-  assertMatch(/await mermaid\.run\(\{ querySelector: '\.mermaid', suppressErrors: true \}\);\n\s+plainTooltips\(content\);/, html);
+// Stands in for mermaid.run with the contract of the vendored bundle: each
+// diagram is drawn, then `await postRenderCallback(id)`, then its tooltips are
+// bound (reading title then). A label image that never loads stops the run.
+function hangingMermaid(seen) {
+  return {
+    run: async ({ querySelector, postRenderCallback }) => {
+      const nodes = [...seenDoc.querySelectorAll(querySelector)];
+      for (const [i, node] of nodes.entries()) {
+        if (node.dataset.hang) return new Promise(() => {});
+        node.innerHTML = `<svg><g title="${node.dataset.tip}"></g></svg>`;
+        if (postRenderCallback) await postRenderCallback(`mermaid-${i}`);
+        seen.push(node.querySelector('[title]').getAttribute('title'));
+      }
+    },
+  };
+}
+let seenDoc;
+
+test('each diagram gets plain tooltips before they are bound, even if a later one never finishes', async () => {
+  seenDoc = linkDoc('<pre class="mermaid" data-tip="&lt;div style=\'position:fixed\'&gt;fake&lt;/div&gt;"></pre><pre class="mermaid" data-hang="1"></pre>');
+  const seen = [];
+  const plainTooltips = extractFn('plainTooltips');
+  const drawDiagrams = extractFn('drawDiagrams', { mermaid: hangingMermaid(seen), plainTooltips });
+  drawDiagrams(seenDoc.body);
+  await new Promise(r => setTimeout(r, 20));
+  assert(seen.length === 1, 'first diagram not bound: ' + seen.length);
+  assert(seen[0] === "&lt;div style='position:fixed'>fake&lt;/div>", 'tooltip bound as HTML: ' + seen[0]);
+});
+
+test('rendering draws diagrams through drawDiagrams', () => {
+  assertMatch(/await drawDiagrams\(content\);/, html);
+  assert((html.match(/mermaid\.run\(/g) || []).length === 1, 'mermaid.run must only be called from drawDiagrams');
 });
 
 test("a document's drag-bar class does not get the app's drag region", () => {
@@ -1183,6 +1217,8 @@ test('a tag mismatch tells you to delete the release and its tag', () => {
 });
 
 // --- Summary ---
+
+await Promise.all(pendingTests);
 
 console.log(`\n${passed + failed} tests, ${passed} passed, ${failed} failed\n`);
 process.exit(failed > 0 ? 1 : 0);
