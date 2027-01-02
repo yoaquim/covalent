@@ -477,6 +477,11 @@ test('opener plugin is registered in Rust and Cargo.toml', () => {
   assert(/^tauri-plugin-opener\s*=/m.test(toml));
 });
 
+test('a navigation guard keeps every window on the app', () => {
+  const rs = readFileSync(new URL('../src-tauri/src/main.rs', import.meta.url), 'utf-8');
+  assertMatch(/\.plugin\(\s*tauri::plugin::Builder::<tauri::Wry>::new\("navigation-guard"\)\s*\.on_navigation\(\|_, url\| is_app_url\(url\)\)\s*\.build\(\),?\s*\)/, rs);
+});
+
 test('opener:default permission granted to all windows', () => {
   const cap = JSON.parse(readFileSync(new URL('../src-tauri/capabilities/default.json', import.meta.url), 'utf-8'));
   assert(cap.permissions.includes('opener:default'));
