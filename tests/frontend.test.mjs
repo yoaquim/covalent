@@ -743,6 +743,9 @@ test('a clicked document link is marked as coming from a document', () => {
   assertMatch(/invoke\('open_new_window',\s*\{\s*filePath:\s*event\.payload\s*\}/, html, 'a file opened by the user stays unmarked');
   const rs = readFileSync(new URL('../src-tauri/src/main.rs', import.meta.url), 'utf-8');
   assertMatch(/fn open_new_window\([^)]*from_link: Option<bool>/, rs);
+  // Tauri: creating a window in a synchronous command deadlocks on Windows;
+  // async also keeps the link walk off the main thread.
+  assertMatch(/#\[tauri::command\(async\)\]\s*fn open_new_window\(/, rs);
   assertMatch(/from_link[\s\S]*checked_local_path\(/, rs.match(/fn open_new_window[\s\S]*?\n\}/)?.[0] ?? '', 'a clicked link is checked before its window opens');
 });
 

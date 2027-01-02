@@ -319,7 +319,9 @@ fn watch_file(
     Ok(())
 }
 
-#[tauri::command]
+// test-first-ok: covered by the open_new_window wiring test in tests/frontend.test.mjs
+// Creating a window in a synchronous command deadlocks on Windows.
+#[tauri::command(async)]
 fn open_new_window(
     app: AppHandle,
     file_path: Option<String>,
