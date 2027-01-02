@@ -798,7 +798,7 @@
           if (t) t.opener.openUrl(action.url);
           else window.open(action.url, '_blank', 'noopener');
         } else if (action.type === 'markdown' && t) {
-          t.core.invoke('open_new_window', { filePath: action.path, fragment: action.fragment, fromLink: true });
+          t.core.invoke('open_new_window', { filePath: action.path, fragment: action.fragment, fromLink: true }).catch((err) => console.error(err));
         } else if (action.type === 'local' && t) {
           // Checked in Rust first: the file manager follows links to a share.
           t.core.invoke('reveal_linked_file', { path: action.path }).catch((err) => console.error(err));

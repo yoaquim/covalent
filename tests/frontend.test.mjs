@@ -738,7 +738,8 @@ test('click handler passes the fragment to open_new_window', () => {
 // A clicked link is checked like a picture (links leading to a share are refused);
 // a file the user opened from Finder or Explorer is not.
 test('a clicked document link is marked as coming from a document', () => {
-  assertMatch(/invoke\('open_new_window',\s*\{\s*filePath:\s*action\.path,\s*fragment:\s*action\.fragment,\s*fromLink:\s*true\s*\}/, html);
+  // Rust may refuse it; the rejection is handled, not left unhandled.
+  assertMatch(/invoke\('open_new_window',\s*\{\s*filePath:\s*action\.path,\s*fragment:\s*action\.fragment,\s*fromLink:\s*true\s*\}\)\.catch\(/, html);
   assertMatch(/invoke\('open_new_window',\s*\{\s*filePath:\s*event\.payload\s*\}/, html, 'a file opened by the user stays unmarked');
   const rs = readFileSync(new URL('../src-tauri/src/main.rs', import.meta.url), 'utf-8');
   assertMatch(/fn open_new_window\([^)]*from_link: Option<bool>/, rs);

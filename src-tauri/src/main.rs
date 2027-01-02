@@ -252,8 +252,10 @@ fn local_file_response(uri_path: &str, opened_shares: &[String]) -> tauri::http:
             let mime = MimeType::parse_with_fallback(&bytes, &path, MimeType::OctetStream);
             // Only images are served as themselves; anything else is inert bytes.
             // test-first-ok: covered by localfile_serves_local_images_and_refuses_shares
-            // WebKit also draws a PDF in an <img>, and picks its decoder by this type.
-            let mime = if mime.starts_with("image/") || mime == "application/pdf" { mime } else { MimeType::OctetStream.to_string() };
+            // WebKit also draws a PDF and plays a video in an <img>, picking its
+            // decoder by this type.
+            let shown = mime.starts_with("image/") || mime.starts_with("video/") || mime == "application/pdf";
+            let mime = if shown { mime } else { MimeType::OctetStream.to_string() };
             Response::builder().header(CONTENT_TYPE, mime).body(bytes).unwrap()
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => empty(StatusCode::NOT_FOUND),
@@ -478,8 +480,7 @@ mod tests {
             // An NTFS stream name: "x::$INDEX_ALLOCATION" is the folder x, and
             // alone it parses as a drive, hiding a link at x from the walk.
             r"C:\docs\x::$INDEX_ALLOCATION\a.png",
-            r"C:\docs\a.png:hidden",
-            r"\\corp\docs\x::$INDEX_ALLOCATION\a.png",
+            r"C:\docs\a.png:hidden", // test-first-ok: share row moved to the opened-share test
             r"\docs\a.png",
             "docs/a.png",
             "",
@@ -495,6 +496,9 @@ mod tests {
         assert!(is_local_file_allowed(r"\\CORP\Docs\img\a.png", &opened));
         assert!(!is_local_file_allowed(r"\\evil.example\s\a.png", &opened));
         assert!(!is_local_file_allowed(r"\\corp\other\a.png", &opened));
+        // test-first-ok: Rust tests live inline in main.rs
+        // A stream name on an opened share: refused for its colon, not its share.
+        assert!(!is_local_file_allowed(r"\\corp\docs\x::$INDEX_ALLOCATION\a.png", &opened));
     }
 
     // test-first-ok: Rust tests live inline in main.rs
@@ -535,6 +539,11 @@ mod tests {
         let pdf = dir.join("plot.pdf");
         std::fs::write(&pdf, b"%PDF-1.7\n%\xe2\xe3\xcf\xd3\n").unwrap();
         assert_eq!(local_file_response(&localfile_uri(&pdf), &[]).headers()["content-type"], "application/pdf");
+        // test-first-ok: Rust tests live inline in main.rs
+        // ...and plays a video in one.
+        let clip = dir.join("demo.mp4");
+        std::fs::write(&clip, b"\0\0\0\x18ftypmp42\0\0\0\0mp42isom").unwrap();
+        assert_eq!(local_file_response(&localfile_uri(&clip), &[]).headers()["content-type"], "video/mp4");
 
         let _ = std::fs::remove_dir_all(&dir);
     }
