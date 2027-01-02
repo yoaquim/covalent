@@ -23,6 +23,7 @@ registry before extraction. No file was fetched from a CDN.
 | marked | 18.0.11 | `marked` | MIT | https://registry.npmjs.org/marked/-/marked-18.0.11.tgz | `sha512-HnslJfsZkRPBDJRHvVtAaWlZHEpSu7u8LgQuJCELjRKuWR+hpq4A7sLq3p8HaI9ypVoXDXxV34CsQJEe1+J5Aw==` |
 | mermaid | 11.17.2 | `mermaid` | MIT | https://registry.npmjs.org/mermaid/-/mermaid-11.17.2.tgz | `sha512-V6K3C8EBdEsPFZXSKMJe6ppQOENxuHARr9GvHX4hh47lAbhMRD9qf4oEK7LoaRQxULMa80/qt5gHO73aCleBBg==` |
 | highlight.js | 11.11.1 | `@highlightjs/cdn-assets` | BSD-3-Clause | https://registry.npmjs.org/@highlightjs/cdn-assets/-/cdn-assets-11.11.1.tgz | `sha512-VEPdHzwelZ12hEX18BHduqxMZGolcUsrbeokHYxOUIm8X2+M7nx5QPtPeQgRxR9XjhdLv4/7DD5BWOlSrJ3k7Q==` |
+| dompurify | 3.5.3 | `dompurify` | MPL-2.0 OR Apache-2.0 | https://registry.npmjs.org/dompurify/-/dompurify-3.5.3.tgz | `sha512-9BxfUHwd3IaEyVPtuPJtby9zT4rMmVY3KRJ3AloWZvEa2l1poVqHB+fknyv8ySOWDfNFXays4eEzqNP2/uesxQ==` |
 | github-markdown-css | 5.8.1 | `github-markdown-css` | MIT | https://registry.npmjs.org/github-markdown-css/-/github-markdown-css-5.8.1.tgz | `sha512-8G+PFvqigBQSWLQjyzgpa2ThD9bo7+kDsriUIidGcRhXgmcaAWUIpCZf8DavJgc+xifjbCG+GvMyWr0XMXmc7g==` |
 
 ## Files
@@ -61,6 +62,17 @@ tarball (under `package/`). "Replaced CDN URL" is what `dist/index.html` loaded 
 | `styles/github.min.css` | `styles/github.min.css` | `3a9a5def8b9c311e5ae43abde85c63133185eed4f0d9f67fea4b00a8308cf066` | https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.11.1/styles/github.min.css |
 | `styles/github-dark.min.css` | `styles/github-dark.min.css` | `9f208d022102b1d0c7aebfecd8e42ca7997d5de636649d2b31ea63093d809019` | https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.11.1/styles/github-dark.min.css |
 | `LICENSE` | `LICENSE` | `6c081431591d9df696c82dc598fe1423765b8a299b200ed00b281afd0f64c490` |  |
+
+### dompurify 3.5.3
+
+Sanitizes rendered Markdown before it enters the page. Added directly from npm (it never had a CDN URL);
+`purify.min.js` is also byte-identical to `dist/purify.min.js` at the upstream `3.5.3` git tag.
+
+| File | Tarball path | sha256 | Replaced CDN URL |
+|---|---|---|---|
+| `purify.min.js` | `dist/purify.min.js` | `67e92273428249a5085fb71928eb3f15f05953acb6c711d40ae7df8fa985f09f` | (none: new dependency) |
+| `LICENSE` | `LICENSE` | `cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30` |  |
+| `LICENSE-MPL` | `LICENSE-MPL` | `fab3dd6bdab226f1c08630b1dd917e11fcb4ec5e1e020e2c16f83a0a13863e85` |  |
 
 ### github-markdown-css 5.8.1
 

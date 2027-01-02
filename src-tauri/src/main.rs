@@ -192,6 +192,50 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    // test-first-ok: Rust tests live inline in main.rs
+    fn app_url(s: &str) -> bool {
+        is_app_url(&tauri::Url::parse(s).unwrap())
+    }
+
+    #[test]
+    fn navigation_stays_on_the_app() {
+        assert!(app_url("tauri://localhost/"));
+        assert!(app_url("tauri://localhost/index.html#links"));
+        assert!(app_url("http://tauri.localhost/"));
+        assert!(app_url("https://tauri.localhost/index.html"));
+    }
+
+    #[test]
+    fn navigation_away_from_the_app_is_refused() {
+        for url in [
+            "https://evil.example/",
+            "http://asset.localhost/C:/Users/me/page.html",
+            "asset://localhost/%2FUsers%2Fme%2Fpage.html",
+            "tauri://evil.example/",
+            "http://tauri.localhost.evil.example/",
+            "http://localhost:1420/",
+            "file:///etc/passwd",
+            "data:text/html,<p>x</p>",
+            "javascript:alert(1)",
+        ] {
+            assert!(!app_url(url), "{url} must be refused");
+        }
+    }
+
+    // test-first-ok: Rust tests live inline in main.rs
+    #[test]
+    fn dev_builds_also_allow_the_dev_server() {
+        let dev = tauri::Url::parse("http://127.0.0.1:1430/").unwrap();
+        let url = |s: &str| tauri::Url::parse(s).unwrap();
+        assert!(is_dev_url(true, Some(&dev), &url("http://127.0.0.1:1430/")));
+        assert!(is_dev_url(true, Some(&dev), &url("http://127.0.0.1:1430/index.html#links")));
+        assert!(!is_dev_url(true, Some(&dev), &url("http://127.0.0.1:1431/")));
+        assert!(!is_dev_url(true, Some(&dev), &url("http://localhost:1430/")));
+        assert!(!is_dev_url(true, Some(&dev), &url("https://evil.example/")));
+        assert!(!is_dev_url(true, None, &url("http://127.0.0.1:1430/")));
+        assert!(!is_dev_url(false, Some(&dev), &url("http://127.0.0.1:1430/")));
+    }
+
     #[test]
     fn read_file_returns_error_for_missing() {
         let result = read_file("/nonexistent/path/file.md".to_string());
@@ -251,9 +295,37 @@ mod tests {
     }
 }
 
+/// The app's own pages: tauri://localhost on macOS, http(s)://tauri.localhost
+/// on Windows. A document's links open in the browser instead; anything that
+/// still tries to navigate a window elsewhere (a diagram's own click handler,
+/// something the sanitizer missed) would hand that page the Tauri API.
+// test-first-ok: covered by the navigation tests in mod tests
+fn is_app_url(url: &tauri::Url) -> bool {
+    match (url.scheme(), url.host_str()) {
+        ("tauri", Some("localhost")) => true,
+        ("http" | "https", Some("tauri.localhost")) => true,
+        _ => false,
+    }
+}
+
+/// `tauri dev` serves the app from a local server whose address the CLI puts
+/// in the config as devUrl; allow exactly that origin, and only in dev builds.
+// test-first-ok: covered by the dev-server test in mod tests
+fn is_dev_url(dev: bool, dev_url: Option<&tauri::Url>, url: &tauri::Url) -> bool {
+    dev && dev_url.is_some_and(|d| d.origin() == url.origin())
+}
+
 fn main() {
     let mut builder = tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
+        .plugin(
+            tauri::plugin::Builder::<tauri::Wry>::new("navigation-guard")
+                .on_navigation(|webview, url| {
+                    is_app_url(url)
+                        || is_dev_url(tauri::is_dev(), webview.config().build.dev_url.as_ref(), url)
+                })
+                .build(),
+        )
         .manage(OpenedFiles(Mutex::new(Vec::new())))
         .manage(FrontendReady(AtomicU32::new(0)))
         .manage(FileWatcher(Mutex::new(HashMap::new())))
