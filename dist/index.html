@@ -648,8 +648,23 @@
     });
 
     // --- Mermaid setup ---
+    // What the sanitizer always removes, here and in Mermaid's own output
+    // (diagram labels are added after the page is sanitized). Forms and image
+    // maps could navigate the window away from the viewer; <style> could hide
+    // it or restyle it into a trap. Popovers and command-opened modal dialogs
+    // draw above the app, and a label's `for` clicks an app control.
+    const SANITIZE_LIMITS = {
+      FORBID_TAGS: ['form', 'area', 'style'],
+      FORBID_ATTR: ['formaction', 'popover', 'popovertarget', 'popovertargetaction', 'command', 'commandfor', 'for'],
+    };
+
+    // Mermaid's defaults plus dompurifyConfig, so a diagram's directives can't change them.
+    const MERMAID_SECURE = ['secure', 'securityLevel', 'startOnLoad', 'maxTextSize', 'suppressErrorRendering', 'maxEdges', 'dompurifyConfig'];
+
     const mermaidLightConfig = {
       startOnLoad: false,
+      dompurifyConfig: SANITIZE_LIMITS,
+      secure: MERMAID_SECURE,
       theme: 'base',
       themeVariables: {
         primaryColor: '#dce6f0',
@@ -669,6 +684,8 @@
 
     const mermaidDarkConfig = {
       startOnLoad: false,
+      dompurifyConfig: SANITIZE_LIMITS,
+      secure: MERMAID_SECURE,
       theme: 'dark',
     };
 
@@ -751,8 +768,10 @@
     function linkHref(target) {
       let fragment = null;
       for (let el = target.closest('a, [href]'); el; el = el.parentElement?.closest('a, [href]')) {
+        // href on anything else, like an SVG <image>, is an address, not a link.
+        const isLink = el.localName === 'a' || el.namespaceURI === 'http://www.w3.org/1998/Math/MathML';
         const href = el.getAttribute('href') ?? el.getAttributeNS('http://www.w3.org/1999/xlink', 'href');
-        if (href == null) continue;
+        if (href == null || !isLink) continue;
         if (!href.startsWith('#')) return href;
         fragment ??= href;
       }
@@ -817,8 +836,8 @@
           data.forceKeepAttr = true;
         }
         // SVG links could navigate away; in-document references (a gradient
-        // reusing another's stops) can't leave the page.
-        if (name === 'xlink:href' && !data.attrValue.startsWith('#')) {
+        // reusing another's stops) and pictures can't leave the page.
+        if (name === 'xlink:href' && tag !== 'image' && !data.attrValue.startsWith('#')) {
           data.keepAttr = false;
         }
         // DOMPurify drops any attribute containing "-->"; keep ordinary alt/title text.
@@ -827,11 +846,7 @@
         }
       });
       return (html) => purify.sanitize(html, {
-        // Forms and image maps could navigate the window away from the viewer;
-        // <style> could hide it or restyle it into a trap. Popovers and
-        // command-opened modal dialogs draw in the top layer, above the app.
-        FORBID_TAGS: ['form', 'area', 'style'],
-        FORBID_ATTR: ['formaction', 'popover', 'popovertarget', 'popovertargetaction', 'command', 'commandfor'],
+        ...SANITIZE_LIMITS,
         // KaTeX's MathML keeps the TeX source in an annotation.
         ADD_TAGS: ['semantics', 'annotation'],
         ADD_ATTR: ['encoding'],

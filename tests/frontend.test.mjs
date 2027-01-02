@@ -782,8 +782,10 @@ const { JSDOM } = createRequire(import.meta.url)('jsdom');
 const requireVendor = createRequire(import.meta.url);
 const sanitizerSrc = html.match(/function createSanitizer\(purify\) \{[\s\S]*?\n    \}\n/);
 const freshPurify = () => requireVendor('../dist/vendor/dompurify/3.5.3/purify.min.js')(new JSDOM('').window);
-const sanitize = sanitizerSrc
-  ? new Function(sanitizerSrc[0] + '\nreturn createSanitizer;')()(freshPurify())
+const limitsSrc = html.match(/const SANITIZE_LIMITS = \{[\s\S]*?\n    \};\n/);
+const sanitizeLimits = limitsSrc ? new Function(limitsSrc[0] + '\nreturn SANITIZE_LIMITS;')() : null;
+const sanitize = sanitizerSrc && limitsSrc
+  ? new Function(limitsSrc[0] + sanitizerSrc[0] + '\nreturn createSanitizer;')()(freshPurify())
   : () => { throw new Error('createSanitizer not found in dist/index.html'); };
 const renderSafe = (md) => sanitize(realMarked.parse(md));
 const katexLib = requireVendor('../dist/vendor/katex/0.16.11/katex.min.js');
@@ -809,6 +811,8 @@ const HOSTILE = [
   ['popover over the app', '<button popovertarget="p" popovertargetaction="show">Read</button><div id="p" popover style="position:fixed;inset:0">x</div>', /popover/i],
   ['modal dialog by command', '<button commandfor="d" command="show-modal">Read</button><dialog id="d">x</dialog>', /command/i],
   ['svg xlink script link', '<svg><a xlink:href="javascript:alert(1)"><text>x</text></a></svg>', /xlink:href|javascript:/i],
+  ['label pressing an app button', '<label for="modal-set">Read</label>', /for=/i],
+  ['svg image with a script url', '<svg><image xlink:href="javascript:alert(1)"/></svg>', /javascript:/i],
 ];
 for (const [name, md, bad] of HOSTILE) {
   test(`hostile Markdown is neutralized: ${name}`, () => {
@@ -968,6 +972,16 @@ test('an outer fragment does not hide an inner link', () => {
   assert(linkHref(doc.getElementById('t')) === 'https://evil.example/');
 });
 
+test('an SVG picture inside a link is not taken for the link', () => {
+  const doc = linkDoc('<a href="https://site.example/"><svg><image id="i" href="https://cdn.example/p.png"/></svg></a>');
+  assert(linkHref(doc.getElementById('i')) === 'https://site.example/', 'picture address taken for the link');
+});
+
+test('an SVG picture with no link around it is not a link', () => {
+  const doc = linkDoc('<svg><image id="i" href="https://cdn.example/p.png"/></svg>');
+  assert(linkHref(doc.getElementById('i')) === null);
+});
+
 test('in-page links still resolve to their fragment', () => {
   const doc = linkDoc('<p><a href="#usage"><b id="b">usage</b></a></p>');
   assert(linkHref(doc.getElementById('b')) === '#usage');
@@ -993,6 +1007,22 @@ test('print drops the transform so pages break normally', () => {
   const rule = print[0].match(/\.markdown-body \{[^}]*\}/);
   assert(rule, 'print .markdown-body rule not found');
   assertMatch(/transform:\s*none !important/, rule[0]);
+});
+
+test('inline SVG keeps embedded pictures', () => {
+  const out = sanitize('<svg><image xlink:href="data:image/png;base64,iVBORw0KGgo="/></svg>');
+  assertMatch(/<image xlink:href="data:image\/png;base64,iVBORw0KGgo="/, out, out);
+});
+
+test('Mermaid sanitizes its own output with the same limits, and diagrams cannot loosen them', () => {
+  assert(sanitizeLimits, 'SANITIZE_LIMITS not found in dist/index.html');
+  const cfgSrc = html.match(/const MERMAID_SECURE = [\s\S]*?\n    const mermaidDarkConfig = \{[\s\S]*?\n    \};\n/);
+  assert(cfgSrc, 'Mermaid configs not found');
+  const [light, dark] = new Function('SANITIZE_LIMITS', cfgSrc[0] + '\nreturn [mermaidLightConfig, mermaidDarkConfig];')(sanitizeLimits);
+  for (const cfg of [light, dark]) {
+    assert(cfg.dompurifyConfig === sanitizeLimits, 'Mermaid must use SANITIZE_LIMITS');
+    assert(cfg.secure && cfg.secure.includes('dompurifyConfig') && cfg.secure.includes('securityLevel'), 'diagram directives could change the limits');
+  }
 });
 
 test('inline SVG keeps in-document xlink:href references', () => {
