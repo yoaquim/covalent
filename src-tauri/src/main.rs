@@ -151,7 +151,30 @@ fn is_local_file_allowed(path: &str, opened_shares: &[String]) -> bool {
     // as a drive. macOS paths may contain colons.
     let drive = b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && sep(b[2]) && !b[2..].contains(&b':');
     let posix = path == "/" || (b.len() >= 2 && b[0] == b'/' && !sep(b[1]) && b[1] != b'?');
-    drive || posix || (!b.contains(&b':') && share_root(path).is_some_and(|s| opened_shares.contains(&s)))
+    // After the drive, or after \\server\share.
+    let plain_parts = |skip: usize| path.split(['\\', '/']).skip(skip).all(is_plain_windows_name);
+    (drive && plain_parts(1))
+        || posix
+        || (!b.contains(&b':') && plain_parts(4) && share_root(path).is_some_and(|s| opened_shares.contains(&s)))
+}
+
+// test-first-ok: covered by network_and_device_paths_are_refused and local_files_are_allowed
+/// A part of a Windows path that names exactly what Windows opens. Windows
+/// strips a last space or dot only from the last part of a path, and reads a
+/// device name (whatever its extension) there, so the link walk, which looks
+/// each part up as a last part, would see a different name than the read.
+fn is_plain_windows_name(part: &str) -> bool {
+    if part == "." || part == ".." {
+        return true;
+    }
+    if part.ends_with(' ') || part.ends_with('.') {
+        return false;
+    }
+    let stem = part.split('.').next().unwrap_or(part).trim_end_matches(' ').to_ascii_uppercase();
+    let numbered = ["COM", "LPT"].iter().any(|p| {
+        stem.strip_prefix(p).is_some_and(|n| matches!(n, "0" | "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"))
+    });
+    !(numbered || matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"))
 }
 
 // test-first-ok: covered by the link, share and volume tests in mod tests
@@ -462,7 +485,20 @@ mod tests {
     fn local_files_are_allowed() {
         // test-first-ok: Rust tests live inline in main.rs
         // "/" itself: macOS's /Volumes/Macintosh HD is a link to it.
-        for path in [r"C:\docs\a.png", "C:/docs/a.png", "/Users/me/a.png", r"D:\x y\a.png", "/"] {
+        for path in [
+            r"C:\docs\a.png",
+            "C:/docs/a.png",
+            "/Users/me/a.png",
+            r"D:\x y\a.png",
+            "/",
+            // test-first-ok: Rust tests live inline in main.rs
+            r"C:\docs\..\a.png",
+            r"C:\docs\.hidden\a.png",
+            r"C:\docs\console\com10.png",
+            r"C:\docs\nullable.png",
+            // macOS names may end in a space or dot.
+            "/Users/me/x /a.png.",
+        ] {
             assert!(is_local_file_allowed(path, &[]), "{path} must be allowed");
         }
     }
@@ -483,6 +519,18 @@ mod tests {
             // alone it parses as a drive, hiding a link at x from the walk.
             r"C:\docs\x::$INDEX_ALLOCATION\a.png",
             r"C:\docs\a.png:hidden", // test-first-ok: share row moved to the opened-share test
+            // Windows strips a last space or dot only from the last part of a
+            // path, and reads device names there: the walk and the read would
+            // see different names.
+            r"C:\docs\x \a.png",
+            r"C:\docs\x.\a.png",
+            r"C:\docs\a.png ",
+            r"C:\docs\a.png.",
+            r"C:\docs\com1",
+            r"C:\docs\COM1.png",
+            r"C:\docs\nul \a.png",
+            r"C:\docs\lpt9.txt\a.png",
+            r"C:\docs\con",
             r"\docs\a.png",
             "docs/a.png",
             "",
@@ -501,6 +549,9 @@ mod tests {
         // test-first-ok: Rust tests live inline in main.rs
         // A stream name on an opened share: refused for its colon, not its share.
         assert!(!is_local_file_allowed(r"\\corp\docs\x::$INDEX_ALLOCATION\a.png", &opened));
+        // test-first-ok: Rust tests live inline in main.rs
+        assert!(!is_local_file_allowed(r"\\corp\docs\x \a.png", &opened));
+        assert!(!is_local_file_allowed(r"\\corp\docs\aux.png", &opened));
     }
 
     // test-first-ok: Rust tests live inline in main.rs
