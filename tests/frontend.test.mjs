@@ -926,6 +926,15 @@ test('alt and title text containing --> survive', () => {
   assertNoMatch(/-->/, out, 'a literal --> must not reach the page inside an attribute');
 });
 
+test('alt and title text containing ]> or a closing tag survive', () => {
+  for (const [alt, title] of [['arr[i]>0', 'a]>b'], ['see </title> here', 'x </textarea> y'], ['A --!> B', 'c</style>d']]) {
+    const out = sanitize(`<img src="x.png" alt="${alt.replace(/</g, '&lt;').replace(/>/g, '&gt;')}" title="${title.replace(/</g, '&lt;').replace(/>/g, '&gt;')}">`);
+    const img = new JSDOM(`<body>${out}</body>`).window.document.querySelector('img');
+    assert(img.hasAttribute('alt') && img.hasAttribute('title'), `lost alt/title for ${alt} / ${title}: ${out}`);
+    assert(img.getAttribute('alt').replace(/\s/g, '') === alt.replace(/\s/g, ''), 'alt text changed: ' + img.getAttribute('alt'));
+  }
+});
+
 test('anchor targets keep their id and name, even reserved ones', () => {
   const out = sanitize('<a name="links"></a><a id="title"></a>');
   assertMatch(/<a name="links">/, out, out);

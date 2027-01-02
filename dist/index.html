@@ -840,9 +840,10 @@
         if (name === 'xlink:href' && tag !== 'image' && !data.attrValue.startsWith('#')) {
           data.keepAttr = false;
         }
-        // DOMPurify drops any attribute containing "-->"; keep ordinary alt/title text.
+        // DOMPurify drops any attribute containing "-->", "]>" or a closing tag;
+        // keep ordinary alt/title text by spacing those out.
         if (name === 'alt' || name === 'title') {
-          data.attrValue = data.attrValue.replace(/--(!?)>/g, '-- $1>');
+          data.attrValue = data.attrValue.replace(/(--!?|\])>/g, '$1 >').replace(/<\//g, '< /');
         }
       });
       return (html) => purify.sanitize(html, {
